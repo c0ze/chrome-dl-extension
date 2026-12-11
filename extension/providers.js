@@ -42,7 +42,7 @@ export const RESERVED_PROFILE_USERNAMES = [
 ];
 
 // The tabs of a profile page that all belong to the same profile.
-const TWITTER_PROFILE_TABS = ["media", "with_replies", "highlights", "articles", "likes"];
+const TWITTER_PROFILE_TABS = ["media", "with_replies", "reposts", "highlights", "articles", "likes"];
 
 /**
  * The handle of the X/Twitter profile a URL shows: the profile itself or one of
@@ -272,8 +272,31 @@ export function mergeScanPasses(posts, media) {
  *
  * One call scans for at most `options.budgetMs` so the service worker keeps
  * getting API responses (and therefore stays alive) while a long scan runs.
+ *
+ * The page must be in front while it is read: X and Facebook load and draw more
+ * of a timeline only in a page the browser is drawing. In a tab behind another
+ * one, or a minimised window, a scroll moves the offset and nothing else, so
+ * such a page is not scrolled and its scan ends as part read (`capped`).
  */
 export async function profileScanChunk(options) {
+  // Whether the browser draws a frame of this page within `ms`. A page with no
+  // frame clock at all (a test DOM) counts as drawn.
+  const drawsWithin = (ms) =>
+    new Promise((resolve) => {
+      if (typeof window.requestAnimationFrame !== "function") {
+        resolve(true);
+        return;
+      }
+      const timer = window.setTimeout(() => resolve(false), ms);
+      window.requestAnimationFrame(() => {
+        window.clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  const frameWaitMs = options.frameWaitMs || 1000;
+  // Looks in a row that found the page undrawn before the scan gives it up.
+  const maxUndrawn = 3;
+
   if (options.provider === "facebook") {
     const fbHosts = new Set(options.hosts || []);
 
@@ -643,6 +666,18 @@ export async function profileScanChunk(options) {
         break;
       }
 
+      if (!(await drawsWithin(frameWaitMs))) {
+        // Scrolling now would pass reels the page never shows.
+        fbProgress.undrawn = (fbProgress.undrawn || 0) + 1;
+        if (fbProgress.undrawn >= maxUndrawn) {
+          fbDone = true;
+          fbCapped = true;
+          break;
+        }
+        continue;
+      }
+      fbProgress.undrawn = 0;
+
       window.scrollBy(0, Math.max(700, Math.floor(window.innerHeight * 0.86)));
       await fbSleep(900);
       // The tab may have moved on during the wait; another profile's reels
@@ -680,7 +715,11 @@ export async function profileScanChunk(options) {
   const hosts = new Set(options.hosts || []);
   const reserved = new Set(options.reserved || []);
   const usernamePattern = /^[A-Za-z0-9_]{1,15}$/;
-  const videoSelector = "video,[data-testid='videoPlayer'],[data-testid='videoComponent']";
+  // A video that is playing or has played is a player with a <video>; one nobody
+  // has played yet is only a preview picture with a play button.
+  const videoSelector =
+    "video,[data-testid='videoPlayer'],[data-testid='videoComponent']," +
+    "[data-testid='previewInterstitial'],[data-testid='playButton']";
 
   // The profile's Posts tab (/<handle>), which the scan reads, or its
   // Videos tab (/<handle>/media), the page a scan is started from.
@@ -723,7 +762,17 @@ export async function profileScanChunk(options) {
   // A profile that no longer exists (deleted, suspended, or renamed away)
   // shows X's empty-state block and no profile header. Both are found by test
   // id, so this works whatever language the page is in.
-  if (document.querySelector("[data-testid='emptyState']") && !document.querySelector("[data-testid='UserName']")) {
+  const emptyState = document.querySelector("[data-testid='emptyState']");
+  if (emptyState && !document.querySelector("[data-testid='UserName']")) {
+    // X shows the same block for a profile it keeps from this viewer (an
+    // age-restricted one, to an account with no birthdate), and there it sends
+    // the viewer to their own settings. That account is not gone.
+    if (emptyState.querySelector("a[href*='/settings']")) {
+      return {
+        ok: false,
+        error: `X does not show @${username} to the account signed in here; the profile page says what it asks for.`,
+      };
+    }
     return { ok: false, gone: true, error: `@${username} does not exist any more, or is suspended.` };
   }
 
@@ -962,6 +1011,18 @@ export async function profileScanChunk(options) {
     if (Date.now() - startedAt >= budgetMs) {
       break;
     }
+
+    if (!(await drawsWithin(frameWaitMs))) {
+      // Scrolling now would pass posts the page never shows.
+      progress.undrawn = (progress.undrawn || 0) + 1;
+      if (progress.undrawn >= maxUndrawn) {
+        done = true;
+        capped = true;
+        break;
+      }
+      continue;
+    }
+    progress.undrawn = 0;
 
     window.scrollBy(0, Math.max(700, Math.floor(window.innerHeight * 0.86)));
     await sleep(900);

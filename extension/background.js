@@ -187,16 +187,60 @@ async function scrollToTop(tabId) {
   await sleep(SCROLL_TOP_SETTLE_MS);
 }
 
+// X and Facebook load and draw more of a timeline only in a tab the browser is
+// drawing, which one behind another tab is not: a scan of it would read the
+// first screen and nothing more (see profileScanChunk). So a tab is read in
+// front, in a window that is in front. Best effort: a tab that is gone is
+// reported by the scan itself.
+async function showTab(tabId) {
+  try {
+    const tab = await chrome.tabs.update(tabId, { active: true });
+    if (typeof tab?.windowId === "number") {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    }
+  } catch (_error) {
+    // Nothing to show.
+  }
+}
+
+// Once a tab has been read, puts `nextTabId` (the picker, the dashboard) in
+// front in its place. Only while the read tab is still the one in front: a user
+// who went to another tab meanwhile stays there, and a tab a newer scan has
+// taken stays in front for it.
+async function showInsteadOf(readTabId, nextTabId) {
+  if (typeof nextTabId !== "number") {
+    return;
+  }
+  try {
+    const read = await chrome.tabs.get(readTabId);
+    if (!read.active || tabScans.has(readTabId)) {
+      return;
+    }
+  } catch (_error) {
+    return; // The read tab is gone, and Chrome has put another in front.
+  }
+  await showTab(nextTabId);
+}
+
 /**
  * Scans a profile page for the picker and settles `key` with one final record.
  * A Twitter profile is read twice, Posts then Media, in the tab it was started
- * from; the tab is put back on `returnUrl` afterwards.
+ * from; the tab is put back on `returnUrl` afterwards. The tab is in front
+ * while it is read (see showTab), and `pickerTabId` takes its place at the end.
  *
  * The final record is the last thing written: the tab is already back where it
- * was and the scan guard is released, because the picker offers Scan Again the
- * moment it sees the record and a restart must then be able to run.
+ * was, the picker is in front and the scan guard is released, because the
+ * picker offers Scan Again the moment it sees the record and a restart must
+ * then be able to run.
  */
-async function scanProfileTab(tabId, provider, username, key, returnUrl = null, { continuation = false } = {}) {
+async function scanProfileTab(
+  tabId,
+  provider,
+  username,
+  key,
+  returnUrl = null,
+  { continuation = false, pickerTabId = null } = {}
+) {
   if (activeScans.has(key)) {
     return;
   }
@@ -210,6 +254,9 @@ async function scanProfileTab(tabId, provider, username, key, returnUrl = null, 
   let owner = false;
   try {
     run.chain = await joinReturnChain(tabId, username, returnUrl, replacing, current);
+    if (current()) {
+      await showTab(tabId);
+    }
     record =
       provider === "twitter"
         ? await scanTwitterProfile(tabId, username, key, run, { current, continuation })
@@ -239,6 +286,7 @@ async function scanProfileTab(tabId, provider, username, key, returnUrl = null, 
     await chrome.storage.session.remove(key).catch(() => {});
     return;
   }
+  await showInsteadOf(tabId, pickerTabId);
   await writeScanRecord(key, record);
 }
 
@@ -596,7 +644,7 @@ async function scanPass(
  * deletes that record on every settled outcome (see releaseScanRecord), so it
  * can't be relied on as the source of truth here.
  */
-async function restartProfileScan(message) {
+async function restartProfileScan(message, sender) {
   const key = typeof message?.key === "string" ? message.key : "";
   const tabId = message?.tabId;
   const username = typeof message?.username === "string" ? message.username : "";
@@ -633,7 +681,11 @@ async function restartProfileScan(message) {
   const returnUrl = provider === "twitter" && !continuation ? tab?.url || null : null;
 
   await writeScanRecord(key, { status: "scanning", provider, username });
-  void scanProfileTab(tabId, provider, username, key, returnUrl, { continuation });
+  // The picker that asked goes behind the profile tab while it is read.
+  void scanProfileTab(tabId, provider, username, key, returnUrl, {
+    continuation,
+    pickerTabId: sender?.tab?.id ?? null,
+  });
   return { ok: true, continuation: Boolean(continuation) };
 }
 
@@ -682,12 +734,13 @@ function showTwitterPosts(tabId, username, current) {
 }
 
 /**
- * Looks at one handle's profile for the handle list: opens it in a background
- * tab, scans the top of its Posts tab and then its Media tab, and closes it
- * again. The URL is validated the same way a toolbar scan's is, so only a real
+ * Looks at one handle's profile for the handle list: opens it in a tab in front
+ * (see showTab), next to the dashboard that asked, scans the top of its Posts
+ * tab and then its Media tab, closes it again and puts the dashboard back in
+ * front. The URL is validated the same way a toolbar scan's is, so only a real
  * X/Twitter profile is ever opened and read.
  */
-async function checkHandle(message) {
+async function checkHandle(message, sender) {
   // Every reply has the same six fields, a failure included.
   const reply = (fields) => ({
     ok: false,
@@ -706,9 +759,14 @@ async function checkHandle(message) {
   }
 
   const key = makeProfileBatchKey();
+  const asker = typeof sender?.tab?.id === "number" ? sender.tab : null;
   let tabId = null;
   try {
-    const tab = await chrome.tabs.create({ url: twitterPostsUrl(target.key), active: false });
+    const tab = await chrome.tabs.create({
+      url: twitterPostsUrl(target.key),
+      active: true,
+      ...(asker ? { windowId: asker.windowId, index: asker.index + 1, openerTabId: asker.id } : {}),
+    });
     tabId = tab.id;
     await waitForTabLoad(tabId);
     // A check reads down the timeline until it reaches the newest post the
@@ -733,6 +791,7 @@ async function checkHandle(message) {
   } finally {
     await chrome.storage.session.remove(key).catch(() => {});
     if (tabId !== null) {
+      await showInsteadOf(tabId, asker?.id);
       await chrome.tabs.remove(tabId).catch(() => {});
     }
   }
@@ -747,18 +806,26 @@ async function findPickerTab() {
 }
 
 /**
- * Shows the picker in a tab next to the page it was opened from. There is only
- * ever one picker: an open one is pointed at the new target and brought
- * forward instead of a second one being opened.
+ * Shows the picker in a tab next to the page it was opened from, and resolves
+ * to that tab's id. There is only ever one picker: an open one is pointed at
+ * the new target and brought forward instead of a second one being opened.
+ * With `behind` the picker is opened or pointed but not brought forward: the
+ * page it was opened from is about to be scanned and has to stay in front for
+ * that (see showTab); the scan brings the picker forward when it ends.
  */
-async function showDownloadPicker(pickerUrl, sourceTab, { keepTarget = false } = {}) {
+async function showDownloadPicker(pickerUrl, sourceTab, { keepTarget = false, behind = false } = {}) {
   const existing = await findPickerTab();
   if (existing) {
     try {
       // With nothing new to download, an open picker keeps what it shows.
-      await chrome.tabs.update(existing.tabId, keepTarget ? { active: true } : { url: pickerUrl, active: true });
-      await chrome.windows.update(existing.windowId, { focused: true });
-      return;
+      await chrome.tabs.update(existing.tabId, {
+        ...(keepTarget ? {} : { url: pickerUrl }),
+        ...(behind ? {} : { active: true }),
+      });
+      if (!behind) {
+        await chrome.windows.update(existing.windowId, { focused: true });
+      }
+      return existing.tabId;
     } catch (_error) {
       // The picker closed between the lookup and the update; open a new one.
     }
@@ -768,7 +835,8 @@ async function showDownloadPicker(pickerUrl, sourceTab, { keepTarget = false } =
     typeof sourceTab?.id === "number"
       ? { windowId: sourceTab.windowId, index: sourceTab.index + 1, openerTabId: sourceTab.id }
       : {};
-  await chrome.tabs.create({ url: pickerUrl, ...placement });
+  const tab = await chrome.tabs.create({ url: pickerUrl, ...placement, ...(behind ? { active: false } : {}) });
+  return tab?.id ?? null;
 }
 
 async function openDownloadPicker(url, source, tab, { fromLink = false } = {}) {
@@ -813,11 +881,13 @@ async function openDownloadPicker(url, source, tab, { fromLink = false } = {}) {
     });
   }
 
-  await showDownloadPicker(chrome.runtime.getURL(`download.html?${params.toString()}`), tab);
+  const pickerTabId = await showDownloadPicker(chrome.runtime.getURL(`download.html?${params.toString()}`), tab, {
+    behind: Boolean(batchKey),
+  });
 
   if (batchKey) {
     // The scan moves the tab between profile tabs; it goes back to where it was.
-    await scanProfileTab(tab.id, target.provider, target.key, batchKey, tab.url || null);
+    await scanProfileTab(tab.id, target.provider, target.key, batchKey, tab.url || null, { pickerTabId });
   }
 }
 
@@ -902,7 +972,7 @@ function updateActionBadge(totals) {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "update-badge") {
     updateActionBadge(message);
     sendResponse({ ok: true });
@@ -910,7 +980,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === "check-handle") {
-    checkHandle(message).then(sendResponse);
+    checkHandle(message, sender).then(sendResponse);
     return true;
   }
 
@@ -918,7 +988,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
 
-  restartProfileScan(message).then(sendResponse, (error) => {
+  restartProfileScan(message, sender).then(sendResponse, (error) => {
     sendResponse({ ok: false, error: error?.message || "Could not restart the profile scan." });
   });
   return true;

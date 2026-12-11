@@ -16,9 +16,11 @@ afterEach(() => mock.timers.reset());
 // hold a scan pass open or change the tab under it; return a result to use it.
 function makeWorld({ tabUrl, scrollY = 0, pages = {} }) {
   const world = {
-    tabs: new Map([[7, { id: 7, windowId: 1, index: 0, url: tabUrl, scrollY, status: "complete" }]]),
+    tabs: new Map([[7, { id: 7, windowId: 1, index: 0, url: tabUrl, scrollY, status: "complete", active: true }]]),
     pages,
     log: [], // ["update", tabId, url] and ["scroll", url, y], in order
+    fronts: [], // the id of each tab brought to the front, in order
+    removed: [],
     chunks: [], // [{ url, scrollY }] per scan pass
     created: [],
     store: new Map(),
@@ -29,6 +31,14 @@ function makeWorld({ tabUrl, scrollY = 0, pages = {} }) {
     getDelays: [], // virtual ms the next tabs.get calls take, one entry per call
   };
   const register = (name) => ({ addListener: (listener) => (world.listeners[name] = listener) });
+  // One tab is in front per window, as in a browser.
+  world.front = (id) => {
+    const shown = world.tabs.get(id);
+    for (const tab of world.tabs.values()) {
+      if (tab.windowId === shown.windowId) tab.active = tab.id === id;
+    }
+    world.fronts.push(id);
+  };
   world.chrome = {
     runtime: {
       getURL: (path) => `${EXTENSION}${path}`,
@@ -49,18 +59,28 @@ function makeWorld({ tabUrl, scrollY = 0, pages = {} }) {
       },
       update: async (id, props) => {
         const tab = world.tabs.get(id);
-        world.log.push(["update", id, props.url]);
+        if (!tab) throw new Error("No tab with that id.");
         if (props.url) {
+          world.log.push(["update", id, props.url]);
           tab.url = props.url;
           tab.scrollY = 0;
         }
+        if (props.active) world.front(id);
         return { ...tab };
       },
+      query: async ({ active, windowId }) =>
+        [...world.tabs.values()].filter((tab) => tab.active === active && tab.windowId === windowId).map((tab) => ({ ...tab })),
       create: async (props) => {
         world.created.push(props);
-        return { id: 100 + world.created.length };
+        const id = 100 + world.created.length;
+        world.tabs.set(id, { id, windowId: props.windowId ?? 1, index: props.index ?? 1, url: props.url, scrollY: 0, status: "complete", active: false });
+        if (props.active !== false) world.front(id);
+        return { ...world.tabs.get(id) };
       },
-      remove: async () => {},
+      remove: async (id) => {
+        world.removed.push(id);
+        world.tabs.delete(id);
+      },
     },
     scripting: {
       executeScript: async ({ target, func, args }) => {
@@ -744,4 +764,109 @@ test("update-badge refreshes from the native host after the dashboard closes and
   mock.timers.tick(20000);
   await Promise.resolve();
   assert.equal(hostCalls.length, 1);
+});
+
+// --- a tab is read in front: X draws no more of a timeline behind another tab ---
+
+test("a toolbar scan keeps the profile tab in front and brings the picker forward when it ends", async () => {
+  const world = makeWorld({ tabUrl: MEDIA, pages: { [plain(POSTS)]: ["p1"], [plain(MEDIA)]: ["m1"] } });
+  const inFront = [];
+  world.chunkHook = (tab) => {
+    inFront.push(tab.active);
+    return null;
+  };
+  let pickerShownAtResult = null;
+  world.setHook = (_key, record) => {
+    if (record.status === "done") pickerShownAtResult = world.tabs.get(101).active;
+  };
+  await load(world);
+
+  await clickToolbar(world);
+  await until(() => world.created.length === 1 && settledRecord(world, batchKey(world)), "the result");
+
+  assert.equal(world.created[0].active, false, "the picker opens behind the profile tab");
+  assert.deepEqual(inFront, [true, true], "both tabs of the profile were read in front");
+  assert.equal(pickerShownAtResult, true, "the picker is in front by the time it has a result to show");
+  assert.equal(world.tabs.get(7).url, MEDIA, "and the profile tab is back where it was");
+});
+
+test("a picker opened for something with no scan comes forward at once", async () => {
+  const world = makeWorld({ tabUrl: "https://x.com/alice/status/1001" });
+  await load(world);
+
+  await clickToolbar(world);
+  await until(() => world.created.length === 1, "the picker");
+
+  assert.notEqual(world.created[0].active, false);
+  assert.equal(world.tabs.get(101).active, true);
+});
+
+test("Scan Again brings the profile tab forward for the read and the picker back after it", async () => {
+  const world = makeWorld({ tabUrl: MEDIA, scrollY: 1500, pages: { [plain(MEDIA)]: ["m2"] } });
+  // The picker is in front, where Scan Again was clicked.
+  world.tabs.set(9, { id: 9, windowId: 1, index: 1, url: `${EXTENSION}download.html`, scrollY: 0, status: "complete", active: false });
+  world.front(9);
+  const inFront = [];
+  world.chunkHook = (tab) => {
+    inFront.push(tab.active);
+    return null;
+  };
+  await load(world);
+  const key = "profileBatch:1:front";
+
+  let response = null;
+  world.listeners.message(
+    { type: "rescan-profile", key, tabId: 7, username: "alice", url: MEDIA },
+    { tab: { id: 9, windowId: 1, index: 1 } },
+    (value) => (response = value)
+  );
+  await until(() => response && settledRecord(world, key), "the result");
+
+  assert.deepEqual(inFront, [true], "the profile tab was in front while it was read");
+  assert.equal(world.tabs.get(9).active, true, "the picker is in front again");
+});
+
+test("a user who went to another tab during the scan is not pulled to the picker", async () => {
+  const world = makeWorld({ tabUrl: MEDIA, pages: { [plain(POSTS)]: ["p1"], [plain(MEDIA)]: ["m1"] } });
+  world.tabs.set(8, { id: 8, windowId: 1, index: 5, url: "https://example.com/", scrollY: 0, status: "complete", active: false });
+  world.chunkHook = (tab) => {
+    if (plain(tab.url) === plain(MEDIA)) world.front(8);
+    return null;
+  };
+  await load(world);
+
+  await clickToolbar(world);
+  await until(() => world.created.length === 1 && settledRecord(world, batchKey(world)), "the result");
+
+  assert.equal(world.tabs.get(8).active, true, "still on the tab the user chose");
+  assert.equal(world.fronts.includes(101), false, "the picker was never brought forward");
+});
+
+test("a check reads the profile in a tab in front, next to the dashboard, and gives the front back", async () => {
+  const world = makeWorld({ tabUrl: `${EXTENSION}download.html`, pages: { [plain(POSTS)]: ["p1"], [plain(MEDIA)]: ["m1"] } });
+  const inFront = [];
+  world.chunkHook = (tab) => {
+    inFront.push([tab.id, tab.active]);
+    return null;
+  };
+  await load(world);
+
+  let reply = null;
+  world.listeners.message(
+    { type: "check-handle", profileUrl: POSTS },
+    { tab: { id: 7, windowId: 1, index: 0 } },
+    (value) => (reply = value)
+  );
+  await until(() => reply, "the check");
+
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.urls, ["p1", "m1"]);
+  assert.deepEqual(
+    { active: world.created[0].active, windowId: world.created[0].windowId, index: world.created[0].index },
+    { active: true, windowId: 1, index: 1 }
+  );
+  assert.deepEqual(inFront, [[101, true], [101, true]]);
+  assert.deepEqual(world.removed, [101], "the check's tab is closed");
+  assert.equal(world.tabs.get(7).active, true, "the dashboard is in front again");
+  assert.deepEqual(world.fronts.slice(-1), [7], "put there before the tab closed, not left to the browser");
 });

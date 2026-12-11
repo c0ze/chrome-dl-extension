@@ -1143,3 +1143,98 @@ test("a pass says which tab of the profile its page was, from the page itself", 
   withPage(`<div role="main"></div>`, "https://x.com/Alice/Media/");
   assert.equal((await profileScanChunk({ ...TWITTER_SCAN_OPTIONS, maxPasses: 1 })).tab, "media");
 });
+
+// --- what X draws for a video nobody has played yet ---------------------------
+
+test("a video that has not been played yet is a video: X draws it as a preview with a play button", async () => {
+  // No <video> and no player until the post is played (or autoplays in view).
+  const preview = `<div data-testid="tweetPhoto"><div data-testid="previewInterstitial"><img><button data-testid="playButton"></button></div></div>`;
+  withPage(
+    `<div role="main">
+       <article>${preview}<a href="/alice/status/3001"><time></time></a></article>
+       <article><div data-testid="tweetPhoto"><img></div><a href="/alice/status/3002"><time></time></a></article>
+       <article>
+         <a href="/alice/status/3003"><time></time></a>
+         <div role="link">${preview}<a href="/bob/status/9003"><time></time></a></div>
+       </article>
+     </div>`,
+    "https://x.com/alice"
+  );
+
+  const result = await profileScanChunk({ ...TWITTER_SCAN_OPTIONS, maxPasses: 1 });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.urls, ["https://x.com/alice/status/3001"], "not the photo, not the quoted post's video");
+});
+
+test("the Videos tab lists posts, each an unplayed preview: all of them are found", async () => {
+  const post = (id) =>
+    `<article><div data-testid="previewInterstitial"><button data-testid="playButton"></button></div>` +
+    `<a href="/alice/status/${id}"><time></time></a><a href="/alice/status/${id}/analytics"></a></article>`;
+  withPage(`<main><div data-testid="primaryColumn">${post(4003)}${post(4002)}${post(4001)}</div></main>`, "https://x.com/alice/media");
+
+  const result = await profileScanChunk({ ...TWITTER_SCAN_OPTIONS, maxPasses: 1 });
+
+  assert.deepEqual(result.urls.sort(), [4001, 4002, 4003].map((id) => `https://x.com/alice/status/${id}`));
+  assert.equal(result.newestId, "4003");
+});
+
+// --- a page the browser is not drawing ---------------------------------------
+
+for (const [name, options, url] of [
+  ["Twitter", TWITTER_SCAN_OPTIONS, "https://x.com/alice/media"],
+  ["Facebook", FACEBOOK_SCAN_OPTIONS, "https://www.facebook.com/somepage/reels"],
+]) {
+  test(`a ${name} page that is not being drawn is not scrolled, and its scan ends as part read`, async () => {
+    const dom = withPage(`<div role="main"></div>`, url);
+    let scrolls = 0;
+    dom.window.scrollBy = () => (scrolls += 1);
+    // A tab behind another one: the frame never comes.
+    dom.window.requestAnimationFrame = () => 0;
+
+    const result = await profileScanChunk({ ...options, budgetMs: 2000, frameWaitMs: 5, progress: {} });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.done, true);
+    assert.equal(result.capped, true, "what a hidden page shows is not the whole profile");
+    assert.equal(scrolls, 0, "scrolling it would pass posts it never showed");
+  });
+
+  test(`a ${name} page that is drawn again is read on`, async () => {
+    const dom = withPage(`<div role="main"></div>`, url);
+    let scrolls = 0;
+    dom.window.scrollBy = () => (scrolls += 1);
+    let frames = 0;
+    // Hidden for the first two looks, then in front again.
+    dom.window.requestAnimationFrame = (callback) => {
+      frames += 1;
+      if (frames > 2) {
+        dom.window.setTimeout(callback, 0);
+      }
+      return frames;
+    };
+
+    const result = await profileScanChunk({ ...options, budgetMs: 1500, frameWaitMs: 5, maxPasses: 1, progress: {} });
+
+    assert.equal(result.ok, true);
+    assert.equal(scrolls, 1);
+    assert.equal(result.progress.undrawn, 0, "the count of undrawn looks starts again");
+  });
+}
+
+test("an account X will not show to the signed-in viewer is not taken for a gone one", async () => {
+  // X's own empty state, as for a gone account, but it sends the viewer to their settings.
+  withPage(
+    `<div role="main"><div data-testid="emptyState"><span data-testid="empty_state_header_text">restricted</span>` +
+      `<div data-testid="empty_state_body_text"><a href="/settings/profile">add it</a></div></div></div>`,
+    "https://x.com/alice"
+  );
+  const result = await profileScanChunk({ ...TWITTER_SCAN_OPTIONS, maxPasses: 1 });
+  assert.equal(result.ok, false);
+  assert.equal(Boolean(result.gone), false, "the account exists: it must not be marked stale");
+  assert.match(result.error, /@alice/);
+});
+
+test("a profile's Reposts tab is the same batch target", () => {
+  assert.deepEqual(batchTargetForUrl("https://x.com/alice/reposts"), { provider: "twitter", key: "alice" });
+});

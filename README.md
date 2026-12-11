@@ -56,8 +56,8 @@ is loaded.
 - Click the extension button on a page with nothing to download, such as a new
   tab, to open the downloads screen on its own (or bring an open one forward)
   without queueing anything.
-- Open any tab of an X/Twitter profile (Posts, Replies, Highlights, Articles,
-  Videos or Likes, such as `https://x.com/username/media`) and click the
+- Open any tab of an X/Twitter profile (Posts, Replies, Reposts, Highlights,
+  Articles, Videos or Likes, such as `https://x.com/username/media`) and click the
   extension button to scan the profile for video posts. The scan
   reads two tabs of the profile in that tab, one after the other: first the
   Posts tab (`https://x.com/username`), then the Videos tab
@@ -65,10 +65,16 @@ is loaded.
   duplicates. Neither tab shows every video on its own: the Videos tab only
   lists posts holding exactly one video and nothing else, so posts with two
   videos, or a video and photos, are missing there, while the Posts tab leaves
-  out the creator's replies and sensitive posts shown behind a warning. The
-  picker tab opens immediately and reports scan progress while it runs,
-  counting the videos of both tabs together; the page is scrolled
-  automatically. Each tab is read from its top, so the first scan finds the
+  out the creator's replies and sensitive posts shown behind a warning. A video
+  counts whether or not it has been played: X draws one nobody has played yet
+  as a preview picture with a play button. The profile tab stays in front
+  while it is read and is scrolled automatically: X only loads and draws more
+  posts in a tab that is in front, so a tab behind another one would give the
+  first screen and nothing more. The picker opens behind it and comes forward
+  when the scan ends (it stays behind if you went to another tab meanwhile).
+  If the profile tab stops being drawn part way (you switched tabs, or
+  minimised the window), the scan does not scroll it and ends as partial.
+  Each tab is read from its top, so the first scan finds the
   same videos whichever tab, and wherever in it, you clicked the button. When
   the scan ends the tab goes back to the exact page it was on when you clicked
   the button and is scrolled back to where it was, and then the picker shows
@@ -201,14 +207,17 @@ is loaded.
   folder only.
 - The handle list holds every X/Twitter account you have downloaded from.
   `Check` (or `Check All`, or a group's `Check`) opens the handle's Posts tab
-  in a background tab, reads down it, then does the same on its Videos tab
-  and closes the tab; posts that were not
+  in a tab in front, next to the dashboard (X loads no more of a timeline in a
+  tab behind another one), reads down it, then does the same on its Videos tab,
+  closes the tab and brings the dashboard back; leave that window on the tab
+  while a check runs, or the check ends as partial. Posts that were not
   downloaded yet show as `N new`. A check remembers the newest post it saw and
   the next one stops when it gets back there on each tab, so a regular check
   only reads what was posted since. Reading two tabs means a check can take up
   to twice as long as it did on one. A check cut short by the scroll limit on
   either tab does not move that mark, so the next one covers the rest. An account that no longer exists
-  is marked `Stale`; `Check All` and group checks skip it, and a check that
+  is marked `Stale` (one X merely keeps from the signed-in account, such as an
+  age-restricted profile, is reported as an error and not marked); `Check All` and group checks skip it, and a check that
   finds the account again, or `Not Stale`, clears the mark. `Download` queues them into the folder that handle already uses,
   `Seen` dismisses them. Chrome asks once for permission to read x.com the
   first time you check. A handle that was only seen in the dashboard history
