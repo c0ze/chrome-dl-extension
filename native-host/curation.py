@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import library_check
 import vtag
@@ -30,6 +32,9 @@ FAVORITE = vtag.FAVORITE
 # <uploader>-<id>.<ext>, the name the downloader gives a video: its id is the
 # one yt-dlp's archive records.
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,15}-(\d{10,})\.")
+FACEBOOK_HOSTS = {"facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com"}
+TWITTER_HOSTS = {"twitter.com", "www.twitter.com", "mobile.twitter.com", "x.com", "www.x.com"}
+FACEBOOK_REEL_RE = re.compile(r"^/reel/(\d+)/?$")
 THUMBNAIL_WIDTH = 320
 FRAME_TIMEOUT_SECONDS = 30
 PRIVATE_FILE_MODE = 0o600
@@ -42,19 +47,22 @@ MAX_REMOVED_PAGE = 200
 @contextlib.contextmanager
 def open_favorites(root: Path, db_path: Path | None = None) -> Iterator[Any]:
     """vtag's database, with vtag's groups taken from root (the library)."""
-    vtag.ROOT = root
+    previous_root = vtag.ROOT
+    vtag.ROOT = Path(root).resolve()
     db = vtag.connect(db_path)
     try:
         yield db
     finally:
         db.close()
+        vtag.ROOT = previous_root
 
 
 def is_favorite(db, path: Path) -> bool:
     """By exact path only: never reads the file, so it is cheap for a long list."""
+    resolved = str(path.resolve())
     row = db.execute(
-        "SELECT 1 FROM files f JOIN tags t ON t.file_id = f.id WHERE f.path = ? AND t.tag = ?",
-        (str(path), FAVORITE),
+        "SELECT 1 FROM files f JOIN tags t ON t.file_id = f.id WHERE f.path IN (?, ?) AND t.tag = ?",
+        (resolved, str(path), FAVORITE),
     ).fetchone()
     return row is not None
 
@@ -77,10 +85,38 @@ def set_favorite(db, path: Path, on: bool) -> bool:
     return on
 
 
+def video_tags(db, path: Path) -> dict[str, Any]:
+    """Custom vtag tags on path (excluding favorite) plus all known tags."""
+    current = vtag.tags_of(db, str(path))
+    known = [tag for tag, _count in vtag.all_tags(db) if tag != FAVORITE]
+    return {
+        "ok": True,
+        "tags": [tag for tag in current if tag != FAVORITE],
+        "known": known,
+        "favorite": FAVORITE in current,
+    }
+
+
+def set_video_tags(db, path: Path, raw_tags: list[Any]) -> dict[str, Any]:
+    """Replace path's non-favorite vtag tags while preserving its favorite state."""
+    current = vtag.tags_of(db, str(path))
+    cleaned: list[str] = []
+    for raw in raw_tags:
+        tag = vtag.clean_tag(str(raw or ""))
+        if not tag or tag == FAVORITE or tag in {".", ".."}:
+            continue
+        cleaned.append(tag)
+    if FAVORITE in current:
+        cleaned.append(FAVORITE)
+    vtag.set_tags(db, str(path), cleaned)
+    vtag.publish(db)
+    return video_tags(db, path)
+
+
 def collection_of(root: Path, path: Path) -> str:
     """The group a file is in: its first folder under root, or vtag's "other"."""
     try:
-        parts = path.relative_to(root).parts
+        parts = path.resolve().relative_to(root.resolve()).parts
     except ValueError:
         return vtag.OTHER
     return parts[0] if len(parts) > 1 else vtag.OTHER
@@ -88,6 +124,7 @@ def collection_of(root: Path, path: Path) -> str:
 
 def favorites(db, root: Path, group: str | None = None) -> dict[str, Any]:
     """Favorites per group, newest first; with `group`, that group's videos."""
+    root_resolved = root.resolve()
     rows = db.execute(
         "SELECT f.path, t.added FROM files f JOIN tags t ON t.file_id = f.id "
         "WHERE t.tag = ? ORDER BY t.added DESC",
@@ -97,12 +134,12 @@ def favorites(db, root: Path, group: str | None = None) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for raw_path, added in rows:
         path = Path(raw_path)
-        name = collection_of(root, path)
+        name = collection_of(root_resolved, path)
         counts[name] = counts.get(name, 0) + 1
         if group is None or name != group:
             continue
         try:
-            relative = str(path.relative_to(root))
+            relative = str(path.resolve().relative_to(root_resolved))
         except ValueError:
             relative = ""
         items.append(
@@ -165,8 +202,28 @@ def removed_path(state_dir: Path) -> Path:
     return state_dir / "removed.json"
 
 
+def removed_lock_path(state_dir: Path) -> Path:
+    return state_dir / "removed.lock"
+
+
 def removed_thumbs(state_dir: Path) -> Path:
     return state_dir / "removed-thumbs"
+
+
+@contextlib.contextmanager
+def file_lock(lock_file: Path) -> Iterator[None]:
+    lock_file.parent.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+    descriptor = os.open(lock_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE_MODE)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def archive_lock_path(archive: Path) -> Path:
+    return archive.with_name(f"{archive.name}.lock")
 
 
 def read_removed(state_dir: Path) -> list[dict[str, Any]]:
@@ -184,14 +241,35 @@ def write_removed(state_dir: Path, items: list[dict[str, Any]]) -> None:
     target = removed_path(state_dir)
     temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump({"items": items}, handle, indent=1)
-    temp.replace(target)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"items": items}, handle, indent=1)
+        temp.replace(target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 def video_id(path: Path) -> str | None:
     match = VIDEO_ID_RE.match(path.name)
     return match.group(1) if match else None
+
+
+def archive_entry_for(video: Path, url: Any) -> tuple[str, str] | None:
+    """(extractor, id) as yt-dlp writes it to archive.txt, or None."""
+    if url:
+        try:
+            parsed = urlparse(str(url))
+        except ValueError:
+            parsed = None
+        hostname = (parsed.hostname or "").lower() if parsed else ""
+        if hostname in FACEBOOK_HOSTS:
+            match = FACEBOOK_REEL_RE.match(parsed.path) if parsed else None
+            return ("facebook", match.group(1)) if match else None
+        if hostname not in TWITTER_HOSTS:
+            return None
+    ident = video_id(video)
+    return ("twitter", ident) if ident else None
 
 
 def archive_lines(archive: Path) -> list[str]:
@@ -201,28 +279,43 @@ def archive_lines(archive: Path) -> list[str]:
         return []
 
 
-def block_download(archive: Path, ident: str) -> bool:
+def block_download(archive: Path, ident: str, extractor: str = "twitter") -> bool:
     """Add the id to the archive; True when this call added it (it was not there)."""
-    line = f"twitter {ident}"
-    if line in archive_lines(archive):
-        return False
-    archive.parent.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
-    descriptor = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE_MODE)
-    with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
-    return True
+    line = f"{extractor} {ident}"
+    with file_lock(archive_lock_path(archive)):
+        if line in archive_lines(archive):
+            return False
+        archive.parent.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+        needs_newline = False
+        try:
+            if archive.is_file() and archive.stat().st_size > 0:
+                with archive.open("rb") as existing:
+                    existing.seek(-1, os.SEEK_END)
+                    needs_newline = existing.read(1) != b"\n"
+        except OSError:
+            pass
+        descriptor = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE_MODE)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+            handle.write(("\n" if needs_newline else "") + line + "\n")
+        return True
 
 
-def unblock_download(archive: Path, ident: str) -> None:
-    lines = archive_lines(archive)
-    kept = [line for line in lines if line != f"twitter {ident}"]
-    if len(kept) == len(lines):
-        return
-    temp = archive.with_name(f"{archive.name}.{os.getpid()}.tmp")
-    descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write("".join(f"{line}\n" for line in kept))
-    temp.replace(archive)
+def unblock_download(archive: Path, ident: str, extractor: str = "twitter") -> None:
+    target_line = f"{extractor} {ident}"
+    with file_lock(archive_lock_path(archive)):
+        lines = archive_lines(archive)
+        kept = [line for line in lines if line != target_line]
+        if len(kept) == len(lines):
+            return
+        temp = archive.with_name(f"{archive.name}.{os.getpid()}.tmp")
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write("".join(f"{line}\n" for line in kept))
+            temp.replace(archive)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
 
 
 def remove_videos(
@@ -239,72 +332,80 @@ def remove_videos(
     record and its thumbnail are written before the file is deleted, so a
     failure never leaves a video gone without a trace.
     """
-    records = read_removed(state_dir)
     removed: list[str] = []
     failed: list[str] = []
-    for target in targets:
-        relative = str(target.get("relative") or "")
-        try:
-            video = library_check.library_file(root, relative)
-            if not video.is_file():
-                raise ValueError("the file is not there any more")
-            if not library_check.inside_library(root, video):
-                raise ValueError("the file is outside the library")
-        except (OSError, ValueError) as error:
-            failed.append(f"{relative or '?'}: {error}")
-            continue
+    with file_lock(removed_lock_path(state_dir)):
+        records = read_removed(state_dir)
+        for target in targets:
+            relative = str(target.get("relative") or "")
+            try:
+                video = library_check.library_file(root, relative)
+                if not video.is_file():
+                    raise ValueError("the file is not there any more")
+                if not library_check.inside_library(root, video):
+                    raise ValueError("the file is outside the library")
+                resolved_video = video.resolve()
+                size = video.stat().st_size
+            except (OSError, ValueError) as error:
+                failed.append(f"{relative or '?'}: {error}")
+                continue
 
-        record_id = uuid.uuid4().hex
-        picture = removed_thumbs(state_dir) / f"{record_id}.jpg"
-        existing = Path(str(target.get("thumb") or ""))
-        has_picture = False
-        if target.get("thumb") and existing.is_file():
-            picture.parent.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
-            shutil.copyfile(existing, picture)
-            picture.chmod(PRIVATE_FILE_MODE)
-            has_picture = True
-        else:
-            has_picture = grab_frame(video, picture)
+            record_id = uuid.uuid4().hex
+            picture = removed_thumbs(state_dir) / f"{record_id}.jpg"
+            existing = Path(str(target.get("thumb") or ""))
+            has_picture = False
+            if target.get("thumb") and existing.is_file():
+                try:
+                    picture.parent.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+                    shutil.copyfile(existing, picture)
+                    picture.chmod(PRIVATE_FILE_MODE)
+                    has_picture = True
+                except OSError:
+                    picture.unlink(missing_ok=True)
+            if not has_picture:
+                has_picture = grab_frame(video, picture)
 
-        ident = video_id(video)
-        favorite = bool(db is not None and is_favorite(db, video))
-        record = {
-            "id": record_id,
-            "relative": relative,
-            "name": video.name,
-            "handle": video.parent.name,
-            "group": collection_of(root, video),
-            "url": target.get("url") or None,
-            "video_id": ident,
-            "size": video.stat().st_size,
-            "duration": video_length(video),
-            "favorite": favorite,
-            "reason": target.get("reason") or "removed",
-            "removed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "thumb": has_picture,
-        }
-        records.insert(0, record)
-        write_removed(state_dir, records)
-        blocked = block_download(archive, ident) if ident else False
-
-        try:
-            # Checked again now: a folder may have been swapped for a symlink since.
-            if not library_check.inside_library(root, video):
-                raise OSError(errno.EPERM, "the file is outside the library")
-            video.unlink()
-        except OSError as error:
-            # Keep the list honest: the file is still there.
-            records.remove(record)
+            archive_item = archive_entry_for(video, target.get("url"))
+            ident = archive_item[1] if archive_item else video_id(video)
+            favorite = bool(db is not None and is_favorite(db, resolved_video))
+            record = {
+                "id": record_id,
+                "relative": relative,
+                "name": video.name,
+                "handle": video.parent.name,
+                "group": collection_of(root, resolved_video),
+                "url": target.get("url") or None,
+                "video_id": ident,
+                "archive_key": f"{archive_item[0]} {archive_item[1]}" if archive_item else None,
+                "size": size,
+                "duration": video_length(video),
+                "favorite": favorite,
+                "reason": target.get("reason") or "removed",
+                "removed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "thumb": has_picture,
+            }
+            records.insert(0, record)
             write_removed(state_dir, records)
-            picture.unlink(missing_ok=True)
-            if blocked and ident:
-                unblock_download(archive, ident)
-            failed.append(f"{relative}: {error.strerror or error}")
-            continue
+            blocked = block_download(archive, archive_item[1], archive_item[0]) if archive_item else False
 
-        if favorite:
-            set_favorite(db, video, False)
-        removed.append(relative)
+            try:
+                # Checked again now: a folder may have been swapped for a symlink since.
+                if not library_check.inside_library(root, video):
+                    raise OSError(errno.EPERM, "the file is outside the library")
+                video.unlink()
+            except OSError as error:
+                # Keep the list honest: the file is still there.
+                records.remove(record)
+                write_removed(state_dir, records)
+                picture.unlink(missing_ok=True)
+                if blocked and archive_item:
+                    unblock_download(archive, archive_item[1], archive_item[0])
+                failed.append(f"{relative}: {error.strerror or error}")
+                continue
+
+            if favorite:
+                set_favorite(db, resolved_video, False)
+            removed.append(relative)
 
     if removed:
         library_check.forget_files(state_dir, set(removed))
@@ -316,8 +417,18 @@ def remove_videos(
     }
 
 
-def removed_page(state_dir: Path, offset: int, limit: int) -> dict[str, Any]:
+def removed_page(state_dir: Path, offset: int, limit: int, query: str = "") -> dict[str, Any]:
     items = read_removed(state_dir)
+    wanted = query.strip().lower().lstrip("@")
+    if wanted:
+        items = [
+            item
+            for item in items
+            if any(
+                wanted in str(item.get(field) or "").lower()
+                for field in ("handle", "group", "name", "relative", "url", "reason")
+            )
+        ]
     offset = max(0, offset)
     limit = max(1, min(limit, MAX_REMOVED_PAGE))
     return {"ok": True, "total": len(items), "offset": offset, "items": items[offset : offset + limit]}
@@ -325,14 +436,19 @@ def removed_page(state_dir: Path, offset: int, limit: int) -> dict[str, Any]:
 
 def allow_again(state_dir: Path, archive: Path, record_id: str) -> dict[str, Any]:
     """Forget a removal, so the video can be downloaded again."""
-    records = read_removed(state_dir)
-    record = next((item for item in records if item.get("id") == record_id), None)
-    if record is None:
-        return {"ok": False, "error": "That removed video is not in the list."}
-    if record.get("video_id"):
-        unblock_download(archive, str(record["video_id"]))
-    records.remove(record)
-    write_removed(state_dir, records)
+    with file_lock(removed_lock_path(state_dir)):
+        records = read_removed(state_dir)
+        record = next((item for item in records if item.get("id") == record_id), None)
+        if record is None:
+            return {"ok": False, "error": "That removed video is not in the list."}
+        archive_key = str(record.get("archive_key") or "").strip()
+        if " " in archive_key:
+            extractor, ident = archive_key.split(" ", 1)
+            unblock_download(archive, ident, extractor)
+        elif record.get("video_id"):
+            unblock_download(archive, str(record["video_id"]))
+        records.remove(record)
+        write_removed(state_dir, records)
     if re.fullmatch(r"[0-9a-f]{32}", record_id):
         (removed_thumbs(state_dir) / f"{record_id}.jpg").unlink(missing_ok=True)
     return {"ok": True, "url": record.get("url")}

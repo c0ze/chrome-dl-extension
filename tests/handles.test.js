@@ -445,3 +445,52 @@ test("the queued message shows the folder the way the picker does", async () => 
     "Queued 3 new videos from @alice in media/twitter/group a/alice",
   ]);
 });
+
+test("refresh during an active check preserves the check progress text", async () => {
+  const page = await setup();
+  const finishScan = page.holdScans();
+  const checking = page.panel.checkHandles([page.entry("alice")]);
+  await settle();
+
+  const summary = page.window.document.getElementById("summary");
+  assert.match(summary.textContent, /Checking 1 of 1: @alice/);
+
+  await page.panel.refresh();
+  assert.match(summary.textContent, /Checking 1 of 1: @alice/, "refresh must not clear active progress");
+
+  finishScan();
+  await checking;
+});
+
+test("stopCheck stops a multi-handle check after the current handle finishes", async () => {
+  const page = await setup({ scanResults: { alice: 2, bob: 5 } });
+  const finishScan = page.holdScans();
+  const running = page.panel.checkHandles([page.entry("alice"), page.entry("bob")]);
+  await settle();
+
+  page.panel.stopCheck();
+  finishScan();
+  await running;
+
+  assert.deepEqual(page.scans, ["alice"], "bob was not checked after stop");
+  assert.match(page.messages.at(-1)[1], /Stopped after checking 1 of 2\. Found 2 new videos\./);
+});
+
+test("Download All queues pending videos for every handle with new videos in a group", async () => {
+  const page = await setup();
+  page.entries[0].pending_count = 2;
+  page.entries[1].pending_count = 3;
+  await page.panel.refresh();
+
+  const downloadAll = [...page.list.querySelectorAll("button")].find((b) => b.textContent === "Download All");
+  assert.ok(downloadAll, "group header offers Download All when handles have new videos");
+  downloadAll.click();
+  await settle();
+
+  const queued = page.log.filter((msg) => msg.type === "download_handle_pending");
+  assert.deepEqual(
+    queued.map((msg) => [msg.handle, msg.group]),
+    [["alice", "group a"], ["bob", "group a"]]
+  );
+  assert.deepEqual(page.messages.at(-1), ["success", "Queued 5 new videos across 2 handles."]);
+});

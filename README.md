@@ -417,7 +417,7 @@ See [yt-dlp's cookie options and dependencies](https://github.com/yt-dlp/yt-dlp)
 
 Queued and running jobs are retained up to a cap of 1000 queued jobs; beyond
 that new downloads are rejected until the queue drains. Finished dashboard
-history is capped at 40 jobs. A single profile scan queues at most 500 videos.
+history is capped at 200 jobs. A single profile scan queues at most 500 videos.
 The log is rotated when it reaches 5 MB, keeping one previous backup, so regular
 use should stay around 10 MB of native-host logs. The extension also stores only
 the last 10 folder paths in Chrome local extension storage.

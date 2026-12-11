@@ -17,8 +17,15 @@ _HANDLE_STATE = tempfile.TemporaryDirectory()
 
 
 def setUpModule() -> None:
-    # Downloads record their handle, so no test may reach the real handle list.
+    # No test may reach the user's real config, download queue, logs, handle list, or vtag state.
     root = Path(_HANDLE_STATE.name)
+    host.APP_DIR = root / "app"
+    host.STATE_DIR = root / "state"
+    host.CONFIG_PATH = host.APP_DIR / "config.json"
+    host.LOG_PATH = host.STATE_DIR / "host.log"
+    host.LOG_BACKUP_PATH = host.STATE_DIR / "host.log.1"
+    host.JOBS_PATH = host.STATE_DIR / "downloads.json"
+    host.JOBS_LOCK_PATH = host.STATE_DIR / "downloads.lock"
     host.HANDLES_PATH = root / "handles.json"
     host.HANDLES_LOCK_PATH = root / "handles.lock"
     host.THUMBS_DIR = root / "thumbs"
@@ -27,6 +34,7 @@ def setUpModule() -> None:
     # Favorites are vtag's: no test may reach the real database or playlists.
     host.curation.vtag.DB_PATH = root / "vtag.db"
     host.curation.vtag.PLAYLIST_DIR = root / "playlists"
+    host.curation.vtag.ROOT = root / "library"
     host.FAVORITE_THUMBS_DIR = root / "favorite-thumbs"
 
 
@@ -1355,6 +1363,11 @@ class HandleStateCase(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         for name, value in (
+            ("APP_DIR", self.root / "app"),
+            ("CONFIG_PATH", self.root / "app" / "config.json"),
+            ("LOG_PATH", self.root / "host.log"),
+            ("LOG_BACKUP_PATH", self.root / "host.log.1"),
+            ("FAVORITE_THUMBS_DIR", self.root / "favorite-thumbs"),
             ("HANDLES_PATH", self.root / "handles.json"),
             ("HANDLES_LOCK_PATH", self.root / "handles.lock"),
             ("THUMBS_DIR", self.root / "thumbs"),
@@ -2654,3 +2667,338 @@ class FavoritesFolderImportTests(LibraryCase):
         self.assertEqual(response["skipped"], [])
         self.assertEqual(self.handles()["alice"]["video_count"], 1)
         self.assertNotIn(host.curation.vtag.FAVORITES_DIR, host.get_handles()["groups"])
+
+
+class ReviewRegressionTests(LibraryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for name, value in (("DB_PATH", Path(temp.name) / "vtag.db"), ("PLAYLIST_DIR", Path(temp.name) / "pl")):
+            patcher = unittest.mock.patch.object(host.curation.vtag, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_facebook_reel_removal_blocks_and_unblocks_facebook_archive_key(self) -> None:
+        reel_file = self.video("fb/alice/alice-1234567890001.mp4")
+        host.ARCHIVE_PATH.write_text("facebook 987654321012\n", encoding="utf-8")
+        self.write_jobs(
+            [
+                {
+                    "id": "f" * 32,
+                    "url": "https://www.facebook.com/reel/987654321012",
+                    "status": "complete",
+                    "filename": str(reel_file),
+                }
+            ]
+        )
+        with unittest.mock.patch.object(host.curation, "video_length", return_value=2.0):
+            response = host.remove_download("f" * 32)
+        self.assertTrue(response["ok"])
+        lines = host.ARCHIVE_PATH.read_text(encoding="utf-8").splitlines()
+        self.assertIn("facebook 987654321012", lines)
+        self.assertNotIn("twitter 1234567890001", lines)
+
+        record = host.curation.read_removed(self.root)[0]
+        host.handle_message({"type": "allow_removed", "id": record["id"]})
+        self.assertNotIn("facebook 987654321012", host.ARCHIVE_PATH.read_text(encoding="utf-8").splitlines())
+
+    def test_symlinked_library_root_supports_favorites_and_removing_favorite(self) -> None:
+        link_root = self.root / "library-link"
+        link_root.symlink_to(self.library, target_is_directory=True)
+        self.video("group d/alice/alice-1234567890001.mp4")
+        linked_file = link_root / "group d/alice/alice-1234567890001.mp4"
+        self.write_jobs(
+            [
+                {
+                    "id": "e" * 32,
+                    "url": "https://x.com/alice/status/1234567890001",
+                    "status": "complete",
+                    "filename": str(linked_file),
+                }
+            ]
+        )
+
+        with unittest.mock.patch.object(host, "library_root", return_value=link_root):
+            fav_res = host.handle_message({"type": "set_favorite", "job_id": "e" * 32, "favorite": True})
+            self.assertTrue(fav_res["ok"])
+            self.assertEqual(fav_res["group"], "group d")
+            self.assertTrue(host.get_jobs()["jobs"][0]["favorite"])
+            listed = host.handle_message({"type": "get_favorites", "group": "group d"})
+            self.assertEqual(listed["groups"], {"group d": 1})
+            self.assertEqual(listed["items"][0]["relative"], "group d/alice/alice-1234567890001.mp4")
+
+            with unittest.mock.patch.object(host.curation, "video_length", return_value=2.0):
+                removed = host.remove_download("e" * 32)
+            self.assertTrue(removed["ok"])
+            self.assertEqual(host.handle_message({"type": "get_favorites"})["groups"], {})
+
+    def test_symlinked_folder_is_refused_for_favorite_play_and_open_folder(self) -> None:
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "clip.mp4").write_bytes(b"x")
+        (self.library / "group d").mkdir(parents=True)
+        (self.library / "group d/alice").symlink_to(elsewhere, target_is_directory=True)
+        rel = "group d/alice/clip.mp4"
+
+        for payload in (
+            {"type": "set_favorite", "relative": rel, "favorite": True},
+            {"type": "play_library_file", "path": rel},
+            {"type": "open_library_folder", "path": rel},
+        ):
+            with self.assertRaises(ValueError):
+                host.handle_message(payload)
+
+        thumbs = host.handle_message({"type": "get_favorite_thumbnails", "paths": [rel]})
+        self.assertEqual(thumbs["thumbs"], {})
+
+    def test_play_favorites_rejects_path_traversal_group(self) -> None:
+        response = host.handle_message({"type": "play_favorites", "group": ".."})
+        self.assertFalse(response["ok"])
+
+    def test_parse_progress_line_captures_already_downloaded_filename(self) -> None:
+        line = "[download] /srv/archive/group a/alice/alice-1234567890001.mp4 has already been downloaded"
+        self.assertEqual(
+            host.parse_progress_line(line),
+            {
+                "filename": "/srv/archive/group a/alice/alice-1234567890001.mp4",
+                "status_detail": "Already downloaded",
+            },
+        )
+
+    def test_update_handle_avoids_self_move_when_folder_already_matches_new_handle(self) -> None:
+        self.video("group d/bob/alice-1234567890001.mp4")
+        self.write_jobs([])
+        host.remember_handle(
+            "alice",
+            ["https://x.com/alice/status/1234567890001"],
+            base_dir=str(self.library / "group d"),
+            name="bob",
+            replace_folder=True,
+        )
+
+        response = host.update_handle("alice", "bob", None)
+
+        self.assertTrue(response["ok"])
+        self.assertTrue((self.library / "group d/bob/alice-1234567890001.mp4").is_file())
+        self.assertEqual(response["handle"]["handle"], "bob")
+
+    def test_update_handle_collision_in_second_group_leaves_first_group_untouched(self) -> None:
+        self.video("group a/old_name/a.mp4")
+        self.video("group d/old_name/d.mp4")
+        host.import_library()
+        # Destination already exists in the second group.
+        self.video("group d/new_name/old_name/existing.mp4")
+
+        with self.assertRaises(ValueError):
+            host.update_handle("old_name", "new_name", None)
+
+        self.assertTrue((self.library / "group a/old_name/a.mp4").is_file())
+        self.assertTrue((self.library / "group d/old_name/d.mp4").is_file())
+        self.assertIn("old_name", self.handles())
+
+    def test_mark_handle_seen_includes_group_in_response(self) -> None:
+        self.write_jobs([])
+        host.add_handle("alice", "group a")
+        host.record_handle_scan("alice", ["https://x.com/alice/status/1001"])
+
+        response = host.mark_handle_seen("alice")
+
+        self.assertTrue(response["ok"])
+        self.assertEqual(response["handle"]["group"], "group a")
+        self.assertEqual(response["handle"]["folders"][0]["group"], "group a")
+
+    def test_installer_marks_host_executable_when_vtag_is_regular_file(self) -> None:
+        import importlib.util
+        import stat
+
+        here = Path(__file__).resolve().parent
+        spec = importlib.util.spec_from_file_location("installer_mod", here.parent / "scripts" / "install_native_host.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+
+        install_dir = self.root / "install"
+        vtag_bin = self.root / "bin" / "vtag"
+        vtag_bin.parent.mkdir(parents=True)
+        vtag_bin.write_text("custom script", encoding="utf-8")
+
+        non_exec_source = self.root / "yt_dlp_host.py"
+        non_exec_source.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        non_exec_source.chmod(0o644)
+        for mod in installer.HOST_MODULES:
+            (self.root / mod).write_text("", encoding="utf-8")
+
+        with (
+            unittest.mock.patch.object(installer, "INSTALL_DIR", install_dir),
+            unittest.mock.patch.object(installer, "HOST_SCRIPT_PATH", install_dir / "yt_dlp_host.py"),
+            unittest.mock.patch.object(installer, "VTAG_COMMAND", vtag_bin),
+        ):
+            installer.install_host_script(non_exec_source)
+
+        self.assertTrue((install_dir / "yt_dlp_host.py").stat().st_mode & stat.S_IXUSR)
+        self.assertEqual(vtag_bin.read_text(encoding="utf-8"), "custom script")
+        self.assertIn("keyring", installer.DEFAULT_CONFIG)
+
+    def test_retry_failed_jobs_requeues_only_failed_and_reports_failed_count(self) -> None:
+        self.write_jobs(
+            [
+                {"id": "1" * 32, "url": "https://x.com/alice/status/1", "status": "failed", "error": "boom"},
+                {"id": "2" * 32, "url": "https://x.com/alice/status/2", "status": "complete"},
+                {"id": "3" * 32, "url": "https://x.com/alice/status/3", "status": "cancelled"},
+                {"id": "4" * 32, "url": "https://x.com/alice/status/4", "status": "failed", "error": "timeout"},
+            ]
+        )
+        self.assertEqual(host.get_jobs()["failed_count"], 2)
+
+        with unittest.mock.patch.object(host, "launch_next_queued_job", return_value={"started": True}) as launch:
+            response = host.handle_message({"type": "retry_failed_jobs"})
+            snapshot = host.get_jobs()
+
+        self.assertEqual(response, {"ok": True, "retried": 2, "remaining_failed": 0})
+        self.assertGreaterEqual(launch.call_count, 1)
+        jobs_by_id = {job["id"]: job for job in snapshot["jobs"]}
+        self.assertEqual(jobs_by_id["1" * 32]["status"], "queued")
+        self.assertIsNone(jobs_by_id["1" * 32]["error"])
+        self.assertEqual(jobs_by_id["4" * 32]["status"], "queued")
+        self.assertEqual(jobs_by_id["2" * 32]["status"], "complete")
+        self.assertEqual(jobs_by_id["3" * 32]["status"], "cancelled")
+        self.assertEqual(snapshot["failed_count"], 0)
+
+    def test_video_tags_get_and_set_preserves_favorite_and_writes_playlist(self) -> None:
+        clip = self.video("group a/alice/alice-1234567890001.mp4")
+        self.write_jobs(
+            [
+                {
+                    "id": "a" * 32,
+                    "url": "https://x.com/alice/status/1234567890001",
+                    "status": "complete",
+                    "filename": str(clip),
+                }
+            ]
+        )
+        host.handle_message({"type": "set_favorite", "job_id": "a" * 32, "favorite": True})
+
+        saved = host.handle_message({"type": "set_video_tags", "job_id": "a" * 32, "tags": ["Dance ", "outdoor", "favorite"]})
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["tags"], ["dance", "outdoor"])
+        self.assertEqual(saved["known"], ["dance", "outdoor"])
+        self.assertTrue(saved["favorite"])
+
+        loaded = host.handle_message({"type": "get_video_tags", "relative": "group a/alice/alice-1234567890001.mp4"})
+        self.assertEqual(loaded["tags"], ["dance", "outdoor"])
+        self.assertTrue(loaded["favorite"])
+        self.assertTrue((host.curation.vtag.PLAYLIST_DIR / "group a" / "dance.m3u").is_file())
+
+        cleared = host.handle_message({"type": "set_video_tags", "job_id": "a" * 32, "tags": []})
+        self.assertEqual(cleared["tags"], [])
+        self.assertTrue(cleared["favorite"], "clearing custom tags must keep favorite")
+
+    def test_get_removed_filters_by_query_before_paging(self) -> None:
+        host.curation.write_removed(
+            self.root,
+            [
+                {"id": "1" * 32, "handle": "alice", "group": "group a", "name": "alice-1.mp4", "relative": "group a/alice/alice-1.mp4", "reason": "removed"},
+                {"id": "2" * 32, "handle": "bob", "group": "group b", "name": "bob-2.mp4", "relative": "group b/bob/bob-2.mp4", "reason": "duplicate"},
+                {"id": "3" * 32, "handle": "alice", "group": "group b", "name": "alice-3.mp4", "relative": "group b/alice/alice-3.mp4", "reason": "broken"},
+            ],
+        )
+
+        by_handle = host.handle_message({"type": "get_removed", "offset": 0, "limit": 1, "query": "@alice"})
+        self.assertEqual(by_handle["total"], 2)
+        self.assertEqual([item["id"] for item in by_handle["items"]], ["1" * 32])
+
+        by_reason = host.handle_message({"type": "get_removed", "offset": 0, "limit": 10, "query": "duplicate"})
+        self.assertEqual(by_reason["total"], 1)
+        self.assertEqual([item["id"] for item in by_reason["items"]], ["2" * 32])
+
+    def test_get_favorites_attaches_profile_url_only_for_known_x_handles(self) -> None:
+        x_clip = self.video("group a/alice/alice-1234567890001.mp4")
+        fb_clip = self.video("group a/fbpage/fb-1.mp4")
+        outside_clip = self.root / "outside" / "alice" / "loose.mp4"
+        outside_clip.parent.mkdir(parents=True, exist_ok=True)
+        outside_clip.write_bytes(b"video")
+
+        host.handle_message({"type": "add_handle", "handle": "alice", "group": "group a"})
+        with host.curation.open_favorites(self.library) as db:
+            host.curation.set_favorite(db, x_clip, True)
+            host.curation.set_favorite(db, fb_clip, True)
+            host.curation.set_favorite(db, outside_clip, True)
+
+        group_favs = host.handle_message({"type": "get_favorites", "group": "group a"})
+        by_name = {item["name"]: item for item in group_favs["items"]}
+        self.assertEqual(by_name["alice-1234567890001.mp4"]["profile_url"], "https://x.com/alice")
+        self.assertIsNone(by_name["fb-1.mp4"]["profile_url"])
+
+        other_favs = host.handle_message({"type": "get_favorites", "group": "other"})
+        other_by_name = {item["name"]: item for item in other_favs["items"]}
+        self.assertIsNone(other_by_name["loose.mp4"]["profile_url"])
+
+    def test_multi_video_post_splits_into_one_completed_job_per_file(self) -> None:
+        clip1 = self.video("group a/alice/alice-1234567890001.mp4")
+        clip2 = self.video("group a/alice/alice-1234567890002.mp4")
+        clip3 = self.video("group a/alice/alice-1234567890003.mp4")
+        job_dir = str(clip1.parent)
+        job_id = "c" * 32
+        self.write_jobs(
+            [
+                {
+                    "id": job_id,
+                    "url": "https://x.com/alice/status/1234567890999",
+                    "handle": "alice",
+                    "download_dir": job_dir,
+                    "status": "running",
+                    "attempt": "att-1",
+                    "heartbeat": host.time.time(),
+                }
+            ]
+        )
+
+        lines = [
+            f"[download] Destination: {clip1.with_name('alice-1234567890001.fhls-1301.mp4')}\n",
+            f"[download] Destination: {clip1.with_name('alice-1234567890001.fhls-audio.mp4')}\n",
+            f'[Merger] Merging formats into "{clip1}"\n',
+            f"[download] Destination: {clip2.with_name('alice-1234567890002.fhls-1422.mp4')}\n",
+            f'[Merger] Merging formats into "{clip2}"\n',
+            f"[download] {clip3} has already been downloaded\n",
+        ]
+
+        class FakeProcess:
+            pid = 4321
+            stdout = iter(lines)
+
+            def wait(self) -> int:
+                return 0
+
+            def poll(self) -> int:
+                return 0
+
+        payload = host.encode_worker_payload(
+            {
+                "id": job_id,
+                "attempt": "att-1",
+                "download_dir": job_dir,
+                "url": "https://x.com/alice/status/1234567890999",
+                "source": "extension",
+            }
+        )
+        with (
+            unittest.mock.patch.object(host.subprocess, "Popen", return_value=FakeProcess()),
+            unittest.mock.patch.object(host, "notify"),
+            unittest.mock.patch.object(host, "start_job_heartbeat", return_value=unittest.mock.MagicMock()),
+            unittest.mock.patch.object(host, "launch_next_queued_job"),
+            unittest.mock.patch.object(host, "save_job_thumbnail") as save_thumb,
+        ):
+            code = host.run_download_worker(payload)
+
+        self.assertEqual(code, 0)
+        jobs = host.get_jobs()["jobs"]
+        self.assertEqual(len(jobs), 3)
+        self.assertEqual([job["filename"] for job in jobs], [str(clip1), str(clip2), str(clip3)])
+        self.assertEqual([job["status"] for job in jobs], ["complete", "complete", "complete"])
+        self.assertEqual(jobs[0]["id"], job_id)
+        self.assertEqual(len({job["id"] for job in jobs}), 3)
+        self.assertTrue(all("output_files" not in job for job in jobs))
+        self.assertEqual(
+            [call.args[0] for call in save_thumb.call_args_list],
+            [job["id"] for job in jobs],
+        )

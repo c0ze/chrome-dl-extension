@@ -82,15 +82,6 @@ async function loadConfig() {
     elements.configPath.textContent = response.config_path || "Unknown";
     elements.logPath.textContent = response.log_path || "Unknown";
 
-    const reason = new URLSearchParams(window.location.search).get("reason");
-    if (reason === "host-error") {
-      showMessage(
-        "error",
-        "Chrome could not reach the native host. Run ./scripts/install_native_host.py --browser chrome and reload the extension."
-      );
-      return;
-    }
-
     showMessage("success", "Native host detected. Settings are ready to edit.");
   } catch (error) {
     elements.configPath.textContent = "Not installed";

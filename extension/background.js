@@ -1,3 +1,4 @@
+import { badgeState } from "./grouping.js";
 import {
   TWITTER_HOSTS,
   FACEBOOK_HOSTS,
@@ -13,7 +14,9 @@ import {
 } from "./providers.js";
 
 const MENU_ID = "download-with-ytdlp";
+const HOST_NAME = "dev.arda.ytdlp_host";
 const PICKER_URL = chrome.runtime.getURL("download.html");
+const BADGE_REFRESH_MS = 10000;
 const PROFILE_BATCH_PREFIX = "profileBatch:";
 const PROFILE_BATCH_TTL_MS = 10 * 60 * 1000;
 const PROFILE_SCAN_CHUNK_MS = 4000;
@@ -626,7 +629,7 @@ async function restartProfileScan(message) {
   } catch (_error) {
     // The scan reports the tab as unreadable.
   }
-  const continuation = provider === "twitter" && tab ? scanPageTab(tab.url, username) : null;
+  const continuation = !message?.full && provider === "twitter" && tab ? scanPageTab(tab.url, username) : null;
   const returnUrl = provider === "twitter" && !continuation ? tab?.url || null : null;
 
   await writeScanRecord(key, { status: "scanning", provider, username });
@@ -769,7 +772,7 @@ async function showDownloadPicker(pickerUrl, sourceTab, { keepTarget = false } =
 }
 
 async function openDownloadPicker(url, source, tab, { fromLink = false } = {}) {
-  if (tab?.url?.startsWith(PICKER_URL)) {
+  if (!fromLink && tab?.url?.startsWith(PICKER_URL)) {
     // The button was clicked on the picker itself; it is already in front.
     return;
   }
@@ -828,7 +831,84 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
+let badgePollTimer = null;
+
+function clearBadgePollTimer() {
+  if (badgePollTimer !== null) {
+    clearTimeout(badgePollTimer);
+    badgePollTimer = null;
+  }
+}
+
+function scheduleBadgeRefresh() {
+  clearBadgePollTimer();
+  badgePollTimer = setTimeout(() => {
+    badgePollTimer = null;
+    void refreshBadgeInBackground();
+  }, BADGE_REFRESH_MS);
+}
+
+async function refreshBadgeInBackground() {
+  if (typeof chrome.runtime?.sendNativeMessage !== "function") {
+    return;
+  }
+  try {
+    // While the dashboard tab is open, its own poll keeps the badge updated.
+    if (await findPickerTab()) {
+      return;
+    }
+  } catch (_error) {
+    // Fall through and ask the host directly.
+  }
+  try {
+    const response = await new Promise((resolve, reject) => {
+      chrome.runtime.sendNativeMessage(HOST_NAME, { type: "get_downloads" }, (reply) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve(reply);
+      });
+    });
+    if (!response?.ok) {
+      return;
+    }
+    const jobs = Array.isArray(response.jobs) ? response.jobs : [];
+    const failed =
+      typeof response.failed_count === "number"
+        ? response.failed_count
+        : jobs.filter((job) => job.status === "failed").length;
+    updateActionBadge({
+      active: response.active_count || 0,
+      queued: response.queued_count || 0,
+      failed,
+    });
+  } catch (_error) {
+    // Host unavailable; wait for the dashboard to report again.
+  }
+}
+
+function updateActionBadge(totals) {
+  const { text, color } = badgeState(totals);
+  void chrome.action?.setBadgeText?.({ text })?.catch?.(() => {});
+  if (text) {
+    void chrome.action?.setBadgeBackgroundColor?.({ color })?.catch?.(() => {});
+  }
+  const pending = (Number(totals?.active) || 0) + (Number(totals?.queued) || 0);
+  if (pending > 0) {
+    scheduleBadgeRefresh();
+  } else {
+    clearBadgePollTimer();
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "update-badge") {
+    updateActionBadge(message);
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message?.type === "check-handle") {
     checkHandle(message).then(sendResponse);
     return true;

@@ -1,7 +1,8 @@
 // The Library Check page: starts a scan of the download folder and shows what
 // it found: broken videos and sets of duplicates, with removal of files.
 
-import { formatBytes, formatDuration, scanSummary } from "./grouping.js";
+import { findHandleEntry, formatBytes, formatDuration, scanSummary, twitterProfileUrl } from "./grouping.js";
+import { createPlayer, playerLabel } from "./player.js";
 
 const HOST_NAME = "dev.arda.ytdlp_host";
 const PAGE_SIZE = 40;
@@ -16,7 +17,7 @@ const TABS = {
 
 const elements = Object.fromEntries(
   [
-    "message", "scan-summary", "library-root", "scan-button", "scan-progress", "scan-fill",
+    "message", "player", "scan-summary", "library-root", "scan-button", "scan-progress", "scan-fill",
     "tab-broken", "tab-identical", "tab-similar", "bulk-button", "tab-hint", "report-list", "more-button",
   ].map((id) => [id, document.getElementById(id)])
 );
@@ -26,6 +27,13 @@ let tab = "identical";
 let items = [];
 let total = 0;
 let pollTimer = null;
+let loadTicket = 0;
+let loadingMore = false;
+let thumbnailsInFlight = false;
+let thumbnailsPending = false;
+let playerName = playerLabel("");
+let inlinePlayer = null;
+let knownHandles = [];
 const thumbnails = new Map();
 const missingThumbnails = new Set();
 
@@ -64,11 +72,85 @@ function makeButton(label, title, extraClass, onClick) {
   return button;
 }
 
-function fileActions(path) {
+function getPlayer() {
+  inlinePlayer ??= createPlayer({ root: elements.player, playerName });
+  return inlinePlayer;
+}
+
+function libraryHandle(relative) {
+  const parts = String(relative || "").split("/").filter(Boolean);
+  return parts.length >= 2 ? parts[parts.length - 2] : "";
+}
+
+function knownProfileUrl(relative) {
+  const rel = String(relative || "").replace(/^\/+/, "");
+  for (const entry of knownHandles) {
+    for (const folder of entry.folders || []) {
+      const prefix = folder.group ? `${folder.group}/${folder.name}` : folder.name;
+      if (prefix && rel.startsWith(`${prefix}/`)) {
+        return twitterProfileUrl(entry.handle);
+      }
+    }
+  }
+  const entry = findHandleEntry(knownHandles, libraryHandle(rel));
+  return entry ? twitterProfileUrl(entry.handle) : null;
+}
+
+function playFiles(paths, index) {
+  const root = String(status.library_root || "").replace(/\/+$/, "");
+  if (!root || !elements.player) {
+    void fileAction("play_library_file", paths[index]);
+    return;
+  }
+  const queue = paths.map((relative) => ({
+    path: `${root}/${relative}`,
+    title: libraryHandle(relative),
+    profileUrl: knownProfileUrl(relative),
+    favorite: false,
+    relative,
+  }));
+  let removedAny = false;
+  const openedTab = tab;
+  getPlayer().open(queue, index, {
+    toggleFavorite: async (entry) => {
+      const response = await hostAction(
+        { type: "set_favorite", relative: entry.relative, favorite: !entry.favorite },
+        "Could not change the favorite."
+      );
+      return Boolean(response.favorite);
+    },
+    getTags: (entry) => hostAction({ type: "get_video_tags", relative: entry.relative }, "Could not load tags."),
+    setTags: (entry, tags) =>
+      hostAction({ type: "set_video_tags", relative: entry.relative, tags }, "Could not save tags."),
+    remove: async (entry) => {
+      if (!window.confirm("Delete this video from disk? Removed videos are listed on the downloads screen.")) {
+        return false;
+      }
+      await hostAction(
+        { type: "remove_library_files", reason: openedTab === "broken" ? "broken" : "duplicate", paths: [entry.relative] },
+        "The file could not be removed."
+      );
+      removedAny = true;
+      showMessage("success", "Deleted 1 file. It is listed under Removed on the downloads screen.");
+      return true;
+    },
+    external: (entry) => {
+      void fileAction("play_library_file", entry.relative);
+    },
+    closed: () => {
+      if (removedAny) {
+        void refreshStatus({ reload: false }).then(() => loadReport());
+      }
+    },
+  });
+}
+
+function fileActions(path, onPlay) {
   const actions = document.createElement("div");
   actions.className = "download-actions";
   actions.append(
-    makeButton("Play", "Open this video in the configured player", "", () => {
+    makeButton("Play", "Play this video here", "", onPlay),
+    makeButton(playerName, "Open this video in the configured player", "button-muted-small", () => {
       void fileAction("play_library_file", path);
     }),
     makeButton("Folder", "Open the containing folder", "button-muted-small", () => {
@@ -81,7 +163,7 @@ function fileActions(path) {
   return actions;
 }
 
-function makeBrokenItem(item) {
+function makeBrokenItem(item, index) {
   const row = document.createElement("article");
   row.className = "download-item";
   const main = document.createElement("div");
@@ -89,7 +171,10 @@ function makeBrokenItem(item) {
   const title = document.createElement("p");
   title.className = "download-title";
   title.textContent = item.path;
-  main.append(title, fileActions(item.path));
+  main.append(
+    title,
+    fileActions(item.path, () => playFiles(items.map((entry) => entry.path), index))
+  );
   const error = document.createElement("p");
   error.className = "download-error";
   error.textContent = `${formatBytes(item.size)}: ${item.error}`;
@@ -97,12 +182,12 @@ function makeBrokenItem(item) {
   return row;
 }
 
-function makeFileTile(file, keep) {
+function makeFileTile(file, keep, groupPaths, index) {
   const tile = document.createElement("article");
   tile.className = "download-tile";
 
   const picture = document.createElement("div");
-  picture.className = "tile-picture";
+  picture.className = "tile-picture playable";
   const data = thumbnails.get(file.thumb);
   if (data) {
     const image = document.createElement("img");
@@ -112,6 +197,7 @@ function makeFileTile(file, keep) {
   } else {
     picture.textContent = "No preview";
   }
+  picture.addEventListener("click", () => playFiles(groupPaths, index));
   if (keep) {
     const badge = document.createElement("span");
     badge.className = "download-status complete";
@@ -132,7 +218,7 @@ function makeFileTile(file, keep) {
     part.textContent = text;
     meta.append(part);
   }
-  body.append(title, meta, fileActions(file.path));
+  body.append(title, meta, fileActions(file.path, () => playFiles(groupPaths, index)));
   tile.append(picture, body);
   return tile;
 }
@@ -159,7 +245,8 @@ function makeGroup(group) {
   );
   const files = document.createElement("div");
   files.className = "group-items tiles";
-  group.files.forEach((file, index) => files.append(makeFileTile(file, index === 0)));
+  const groupPaths = group.files.map((file) => file.path);
+  group.files.forEach((file, index) => files.append(makeFileTile(file, index === 0, groupPaths, index)));
   card.append(head, files);
   return card;
 }
@@ -193,23 +280,33 @@ function render() {
     empty.textContent = status.finished_at ? "Nothing here." : "Scan the library to fill this in.";
     elements["report-list"].append(empty);
   }
-  items.forEach((item) => {
-    elements["report-list"].append(tab === "broken" ? makeBrokenItem(item) : makeGroup(item));
+  items.forEach((item, index) => {
+    elements["report-list"].append(tab === "broken" ? makeBrokenItem(item, index) : makeGroup(item));
   });
   elements["more-button"].classList.toggle("hidden", items.length >= total);
+  elements["more-button"].disabled = loadingMore;
   elements["more-button"].textContent = `Show More (${total - items.length} left)`;
 }
 
 async function loadThumbnails() {
-  const wanted = items
-    .flatMap((item) => item.files || [])
-    .map((file) => file.thumb)
-    .filter((key) => !thumbnails.has(key) && !missingThumbnails.has(key))
-    .slice(0, THUMBNAIL_BATCH);
+  if (thumbnailsInFlight) {
+    thumbnailsPending = true;
+    return;
+  }
+  const currentTab = tab;
+  const wanted = [
+    ...new Set(
+      items
+        .flatMap((item) => item.files || [])
+        .map((file) => file.thumb)
+        .filter((key) => !thumbnails.has(key) && !missingThumbnails.has(key))
+    ),
+  ].slice(0, THUMBNAIL_BATCH);
   if (!wanted.length) {
     return;
   }
 
+  thumbnailsInFlight = true;
   let received = 0;
   try {
     const response = await callHost({ type: "get_library_thumbnails", keys: wanted });
@@ -219,7 +316,17 @@ async function loadThumbnails() {
     }
   } catch (_error) {
     // Tiles stay without a picture.
+  } finally {
+    thumbnailsInFlight = false;
   }
+  if (currentTab !== tab) {
+    if (thumbnailsPending) {
+      thumbnailsPending = false;
+      void loadThumbnails();
+    }
+    return;
+  }
+  thumbnailsPending = false;
   if (!received) {
     wanted.forEach((key) => missingThumbnails.add(key));
   }
@@ -228,23 +335,51 @@ async function loadThumbnails() {
 }
 
 async function loadReport(append = false) {
+  if (append && loadingMore) {
+    return;
+  }
+  const requestedTab = tab;
+  const ticket = ++loadTicket;
+  const stale = () => requestedTab !== tab || ticket !== loadTicket;
+  if (append) {
+    loadingMore = true;
+    elements["more-button"].disabled = true;
+  } else {
+    loadingMore = false;
+  }
+  let loaded = [];
+  let loadedTotal = 0;
   try {
     const response = await hostAction(
-      { type: "get_library_report", kind: tab, offset: append ? items.length : 0, limit: PAGE_SIZE },
+      { type: "get_library_report", kind: requestedTab, offset: append ? items.length : 0, limit: PAGE_SIZE },
       "The report could not be loaded."
     );
-    items = append ? [...items, ...response.items] : response.items;
-    total = response.total;
+    loaded = append ? [...items, ...response.items] : response.items;
+    loadedTotal = response.total;
   } catch (error) {
-    items = [];
-    total = 0;
+    if (stale()) {
+      return;
+    }
+    if (!append) {
+      items = [];
+      total = 0;
+    }
     showMessage("error", error.message);
+    loadingMore = false;
+    render();
+    return;
   }
+  if (stale()) {
+    return;
+  }
+  loadingMore = false;
+  items = loaded;
+  total = loadedTotal;
   render();
   void loadThumbnails();
 }
 
-async function refreshStatus() {
+async function refreshStatus({ reload = true } = {}) {
   const wasRunning = status.state === "running";
   try {
     status = await hostAction({ type: "get_library_scan" }, "The scan status could not be read.");
@@ -256,7 +391,7 @@ async function refreshStatus() {
   if (status.state === "running") {
     pollTimer = window.setTimeout(() => void refreshStatus(), POLL_MS);
     render();
-  } else if (wasRunning || !items.length) {
+  } else if (reload && (wasRunning || !items.length)) {
     await loadReport();
   } else {
     render();
@@ -295,7 +430,7 @@ async function remove(paths, payload = { paths }) {
   } catch (error) {
     showMessage("error", error.message);
   }
-  await refreshStatus();
+  await refreshStatus({ reload: false });
   await loadReport();
 }
 
@@ -309,10 +444,33 @@ elements["bulk-button"].addEventListener("click", () => {
 });
 for (const name of Object.keys(TABS)) {
   elements[`tab-${name}`].addEventListener("click", () => {
+    inlinePlayer?.close();
     tab = name;
     items = [];
     void loadReport();
   });
 }
 
+async function loadStartupMetadata() {
+  try {
+    const response = await callHost({ type: "get_config" });
+    if (response?.ok && response.config) {
+      playerName = playerLabel(response.config.player);
+      inlinePlayer?.setPlayerName(playerName);
+      render();
+    }
+  } catch (_error) {
+    // Keep default Player label.
+  }
+  try {
+    const response = await callHost({ type: "get_handles" });
+    if (response?.ok && Array.isArray(response.handles)) {
+      knownHandles = response.handles;
+    }
+  } catch (_error) {
+    // Leave profile links unlinked until handles are available.
+  }
+}
+
+void loadStartupMetadata();
 void refreshStatus();

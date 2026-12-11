@@ -1,14 +1,17 @@
-// The inline player: an overlay over the downloads column that plays one
-// finished video through a <video> pointing at its file:// URL, with Prev,
-// Next, Favorite, Remove and the external player next to it. It needs the
-// manifest's file:/// host permission and the extension's "Allow access to
-// file URLs" switch. Callers own what the buttons do (see `open`).
+// The inline player: an overlay over the downloads or library column that plays
+// one video through a <video> pointing at its file:// URL, with Prev, Next,
+// Auto-next, Loop (off/1/all), Favorite, vtag tags, Remove, keyboard triage,
+// and the external player next to it. Callers own what the buttons do.
 
-import { OUTSIDE_LIBRARY_NOTE } from "./grouping.js";
+import { OUTSIDE_LIBRARY_NOTE, isTwitterUrl } from "./grouping.js";
+import { createPlayerTags } from "./player-tags.js";
 
 const NO_FILE_ACCESS =
   "Turn on “Allow access to file URLs” for this extension in chrome://extensions.";
 const PLAY_ERROR = "Could not play this file.";
+const AUTO_NEXT_KEY = "playerAutoNext";
+const LOOP_MODE_KEY = "playerLoopMode";
+const LOOP_MODES = ["off", "one", "all"];
 
 // Each path segment is encoded on its own so `#`, `?` and `%` in a file name
 // stay part of the name while the separators stay separators.
@@ -28,9 +31,30 @@ async function checkFileAccess() {
   try {
     return Boolean(await globalThis.chrome.extension.isAllowedFileSchemeAccess());
   } catch {
-    // Unknown: let the video's own error say if the file cannot be read.
     return true;
   }
+}
+
+function readStored(doc, key, fallback) {
+  try {
+    const value = doc.defaultView?.localStorage?.getItem(key);
+    return value === null || value === undefined ? fallback : value;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStored(doc, key, value) {
+  try {
+    doc.defaultView?.localStorage?.setItem(key, value);
+  } catch {
+    // Preference stays for this session only.
+  }
+}
+
+function isEditableTarget(target) {
+  if (!target || typeof target.tagName !== "string") return false;
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || Boolean(target.isContentEditable);
 }
 
 export function createPlayer({ root, playerName }) {
@@ -44,7 +68,7 @@ export function createPlayer({ root, playerName }) {
   }
 
   function actionButton(action, label, title, extraClass, onClick) {
-    const button = element("button", `download-action-button ${extraClass}`, label);
+    const button = element("button", `download-action-button ${extraClass}`.trim(), label);
     button.type = "button";
     button.title = title;
     button.dataset.action = action;
@@ -64,29 +88,30 @@ export function createPlayer({ root, playerName }) {
   const notice = element("p", "message error player-notice hidden");
   notice.setAttribute("role", "alert");
 
-  // A handler that failed (Favorite, Remove): shown under the video, which
-  // keeps playing, unlike `notice`, which replaces a video that cannot play.
   const failure = element("p", "message error player-notice player-failure hidden");
   failure.setAttribute("role", "alert");
 
   const video = element("video", "player-video");
   video.controls = true;
   video.autoplay = true;
-  // Videos start muted. Turning the sound on or off with the video's own
-  // control is kept for the videos after it (Prev, Next, another one opened
-  // from the list) until the page is reloaded.
   let muted = true;
+  let autoNext = readStored(doc, AUTO_NEXT_KEY, "1") !== "0";
+  const savedLoop = readStored(doc, LOOP_MODE_KEY, "off");
+  let loopMode = LOOP_MODES.includes(savedLoop) ? savedLoop : "off";
   video.muted = muted;
+  video.loop = loopMode === "one";
   video.addEventListener("volumechange", () => {
     muted = video.muted;
   });
 
-  const prev = actionButton("prev", "‹ Prev", "Previous video", "button-muted-small", () => step(-1));
+  const prev = actionButton("prev", "‹ Prev", "Previous video (←)", "button-muted-small", () => step(-1));
+  const autoNextButton = actionButton("auto-next", "Auto-next", "", "button-muted-small", () => toggleAutoNext());
+  const loopButton = actionButton("loop", "Loop", "", "button-muted-small", () => cycleLoopMode());
   const favorite = actionButton("favorite", "", "", "favorite-button", () => toggleFavorite());
   const remove = actionButton(
     "remove",
     "Remove",
-    "Delete this video from disk and keep it under Removed",
+    "Delete this video from disk and keep it under Removed (Del)",
     "button-danger",
     () => removeCurrent()
   );
@@ -97,24 +122,25 @@ export function createPlayer({ root, playerName }) {
     "button-muted-small",
     () => session?.handlers.external(current())
   );
-  const next = actionButton("next", "Next ›", "Next video", "button-muted-small", () => step(1));
+  const next = actionButton("next", "Next ›", "Next video (→)", "button-muted-small", () => step(1));
   const actions = element("div", "player-actions");
-  actions.append(prev, favorite, remove, external, next);
+  actions.append(prev, autoNextButton, loopButton, favorite, remove, external, next);
 
-  // For a video the host cannot act on (outside the library folder): Favorite,
-  // Remove and the external player are hidden and this says why.
+  const tagBar = createPlayerTags(doc, {
+    onToggle: (tag) => void toggleTag(tag),
+    onAdd: (newTags) => void addTags(newTags),
+  });
+
   const unmanaged = element("p", "player-note hidden", OUTSIDE_LIBRARY_NOTE);
 
   const box = element("div", "player-box");
-  box.append(head, notice, video, failure, unmanaged, actions);
+  box.append(head, notice, video, failure, unmanaged, actions, tagBar.element);
   root.setAttribute("role", "dialog");
   root.setAttribute("aria-label", "Video player");
   root.replaceChildren(box);
 
-  // { items, index, handlers, busy, notifyWhenIdle } while open, otherwise null.
   let session = null;
-  // null until the first open has asked Chrome; without the extension API
-  // (tests, a plain page) there is nothing to ask.
+  let tagTicket = 0;
   let fileAccess = typeof globalThis.chrome?.extension?.isAllowedFileSchemeAccess === "function" ? null : true;
   let fileAccessCheck = null;
 
@@ -137,40 +163,109 @@ export function createPlayer({ root, playerName }) {
     failure.classList.remove("hidden");
   }
 
+  function updatePlaybackButtons() {
+    autoNextButton.classList.toggle("active", autoNext);
+    autoNextButton.setAttribute("aria-pressed", String(autoNext));
+    autoNextButton.title = autoNext
+      ? "Auto-play next video is on (A)"
+      : "Auto-play next video is off (A)";
+
+    const labels = { off: "Loop", one: "Loop 1", all: "Loop All" };
+    const titles = {
+      off: "Loop off — click for Loop 1 (L)",
+      one: "Looping current video — click for Loop All (L)",
+      all: "Looping playlist — click to turn Loop off (L)",
+    };
+    loopButton.textContent = labels[loopMode];
+    loopButton.title = titles[loopMode];
+    loopButton.classList.toggle("active", loopMode !== "off");
+    loopButton.setAttribute("aria-pressed", String(loopMode !== "off"));
+  }
+
   function updateControls() {
     const { items, index, busy } = session;
     const item = items[index];
     const position = `${index + 1} of ${items.length}`;
-    heading.textContent = item.title ? `@${item.title} · ${position}` : position;
+    const managed = item.managed !== false;
+    const profileUrl = managed && item.profileUrl && isTwitterUrl(item.profileUrl) ? item.profileUrl : null;
+    if (profileUrl) {
+      const link = element("a", "handle-link", `@${item.title}`);
+      link.href = profileUrl;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.title = `Open @${item.title} on X`;
+      heading.replaceChildren(link, ` · ${position}`);
+    } else {
+      heading.textContent = item.title ? `@${item.title} · ${position}` : position;
+    }
     prev.disabled = busy || index === 0;
     next.disabled = busy || index === items.length - 1;
     favorite.disabled = busy;
     remove.disabled = busy;
-    const managed = item.managed !== false;
     for (const control of [favorite, remove, external]) {
       control.classList.toggle("hidden", !managed);
     }
     unmanaged.classList.toggle("hidden", managed);
     favorite.textContent = `${item.favorite ? "★" : "☆"} Favorite`;
-    favorite.title = item.favorite ? "Remove from favorites" : "Add to this group's favorites";
+    favorite.title = item.favorite ? "Remove from favorites (F)" : "Add to this group's favorites (F)";
     favorite.classList.toggle("active", Boolean(item.favorite));
+    updatePlaybackButtons();
+
+    const canTag = managed && typeof session.handlers.getTags === "function" && typeof session.handlers.setTags === "function";
+    tagBar.render({
+      visible: canTag,
+      tags: session.tags,
+      known: session.knownTags,
+      disabled: busy || !session.tagsLoaded,
+    });
   }
 
   function loadCurrent() {
-    if (fileAccess === null) return; // opened again once Chrome has answered
+    if (fileAccess === null) return;
     if (fileAccess === false) {
       showNotice(NO_FILE_ACCESS);
       return;
     }
     clearNotice();
     video.muted = muted;
+    video.loop = loopMode === "one";
     video.src = fileUrl(current().path);
+  }
+
+  function loadCurrentTags() {
+    const s = session;
+    if (!s) return;
+    const item = s.items[s.index];
+    s.tagsLoaded = false;
+    if (item.managed === false || typeof s.handlers.getTags !== "function") {
+      s.tags = [];
+      return;
+    }
+    const ticket = ++tagTicket;
+    Promise.resolve(s.handlers.getTags(item))
+      .then((result) => {
+        if (session !== s || ticket !== tagTicket || !result) return;
+        s.tags = Array.isArray(result.tags) ? result.tags : [];
+        s.knownTags = Array.isArray(result.known) ? result.known : s.knownTags;
+        s.tagsLoaded = true;
+        if (typeof result.favorite === "boolean") {
+          item.favorite = result.favorite;
+        }
+        updateControls();
+      })
+      .catch(() => {
+        // Leave tagsLoaded false so mutations stay disabled until a lookup succeeds.
+      });
   }
 
   function show() {
     failure.classList.add("hidden");
+    session.tags = [];
+    session.tagsLoaded = false;
+    session.endedPending = false;
     updateControls();
     loadCurrent();
+    loadCurrentTags();
   }
 
   function step(delta) {
@@ -181,13 +276,23 @@ export function createPlayer({ root, playerName }) {
     show();
   }
 
-  // Runs one of the caller's handlers with the buttons that change the list
-  // disabled, so a second click or a step cannot overlap it. A failure is
-  // shown under the video and leaves everything as it was, so the button can
-  // be pressed again. `what` finishes "Could not ...".
+  function toggleAutoNext() {
+    autoNext = !autoNext;
+    writeStored(doc, AUTO_NEXT_KEY, autoNext ? "1" : "0");
+    if (session) updatePlaybackButtons();
+  }
+
+  function cycleLoopMode() {
+    loopMode = LOOP_MODES[(LOOP_MODES.indexOf(loopMode) + 1) % LOOP_MODES.length];
+    writeStored(doc, LOOP_MODE_KEY, loopMode);
+    video.loop = loopMode === "one";
+    if (session) updatePlaybackButtons();
+  }
+
   async function whileBusy(what, work) {
     const s = session;
     if (!s || s.busy) return;
+    const itemBefore = s.items[s.index];
     failure.classList.add("hidden");
     s.busy = true;
     updateControls();
@@ -195,11 +300,18 @@ export function createPlayer({ root, playerName }) {
       await work(s);
     } catch (error) {
       if (session === s) showFailure(what, error);
-      else console.error(error); // closed meanwhile: nowhere to show it
+      else console.error(error);
     } finally {
       s.busy = false;
-      if (session === s) updateControls();
-      else if (s.notifyWhenIdle) s.handlers.closed?.();
+      if (session === s) {
+        updateControls();
+        if (s.endedPending && s.items[s.index] === itemBefore) {
+          s.endedPending = false;
+          advanceAfterEnded();
+        }
+      } else if (s.notifyWhenIdle) {
+        s.handlers.closed?.();
+      }
     }
   }
 
@@ -208,6 +320,36 @@ export function createPlayer({ root, playerName }) {
       const item = s.items[s.index];
       item.favorite = Boolean(await s.handlers.toggleFavorite(item));
     });
+  }
+
+  function saveTags(nextTags, { clearOnSuccess = false } = {}) {
+    return whileBusy("update tags", async (s) => {
+      const targetItem = s.items[s.index];
+      tagTicket += 1;
+      const result = await s.handlers.setTags(targetItem, nextTags);
+      if (session === s && s.items[s.index] === targetItem) {
+        if (result) {
+          s.tags = Array.isArray(result.tags) ? result.tags : nextTags;
+          s.knownTags = Array.isArray(result.known) ? result.known : s.knownTags;
+        }
+        if (clearOnSuccess) {
+          tagBar.clearInput();
+        }
+      }
+    });
+  }
+
+  function toggleTag(tag) {
+    if (!session || session.busy || !session.tagsLoaded) return;
+    const nextTags = session.tags.includes(tag)
+      ? session.tags.filter((existing) => existing !== tag)
+      : [...session.tags, tag];
+    return saveTags(nextTags);
+  }
+
+  function addTags(newTags) {
+    if (!session || session.busy || !session.tagsLoaded) return;
+    return saveTags([...session.tags, ...newTags], { clearOnSuccess: true });
   }
 
   function removeCurrent() {
@@ -224,33 +366,83 @@ export function createPlayer({ root, playerName }) {
     });
   }
 
-  function onKeydown(event) {
-    // Esc leaves fullscreen first; only a second one closes the overlay.
-    if (event.key === "Escape" && !doc.fullscreenElement) close();
+  function advanceAfterEnded() {
+    if (!session || session.busy || loopMode === "one") return;
+    if (loopMode === "all") {
+      if (session.index < session.items.length - 1) {
+        step(1);
+      } else if (session.items.length > 1) {
+        session.index = 0;
+        show();
+      } else {
+        video.currentTime = 0;
+        void Promise.resolve(video.play?.()).catch(() => {});
+      }
+      return;
+    }
+    if (autoNext && session.index < session.items.length - 1) {
+      step(1);
+    }
   }
 
+  function onEnded() {
+    if (!session || loopMode === "one") return;
+    if (session.busy) {
+      session.endedPending = true;
+      return;
+    }
+    advanceAfterEnded();
+  }
+
+  function onKeydown(event) {
+    if (!session || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "Escape" && !doc.fullscreenElement) {
+      close();
+      return;
+    }
+    if (isEditableTarget(event.target)) return;
+
+    const key = event.key;
+    if (key === "ArrowLeft") {
+      event.preventDefault();
+      step(-1);
+    } else if (key === "ArrowRight") {
+      event.preventDefault();
+      step(1);
+    } else if (key === " ") {
+      event.preventDefault();
+      if (video.paused) {
+        void Promise.resolve(video.play?.()).catch(() => {});
+      } else {
+        video.pause();
+      }
+    } else if (key === "m" || key === "M") {
+      event.preventDefault();
+      video.muted = !video.muted;
+      muted = video.muted;
+    } else if (key === "l" || key === "L") {
+      event.preventDefault();
+      cycleLoopMode();
+    } else if (key === "a" || key === "A") {
+      event.preventDefault();
+      toggleAutoNext();
+    } else if ((key === "f" || key === "F") && current().managed !== false) {
+      event.preventDefault();
+      void toggleFavorite();
+    } else if ((key === "Delete" || key === "Backspace") && current().managed !== false) {
+      event.preventDefault();
+      void removeCurrent();
+    }
+  }
+
+  video.addEventListener("ended", onEnded);
   video.addEventListener("error", () => {
-    // Unloading the video on close can end in an error too.
     if (session && video.hasAttribute("src")) showNotice(PLAY_ERROR);
   });
   closeButton.addEventListener("click", () => close());
 
-  // items: [{ path, title, favorite, managed? }]; the objects are the caller's,
-  // and `favorite` is kept up to date on them. `managed: false` marks a video
-  // outside the library folder: it plays, with no Favorite, Remove or external
-  // player. handlers:
-  //   toggleFavorite(item) -> Promise<boolean>  the new favorite state
-  //   remove(item)         -> Promise<boolean>  true when the file was deleted
-  //   external(item)                            open it in the external player
-  //   closed()             optional; fires once after the overlay has closed
-  //                        and after any Favorite or Remove still pending at
-  //                        that moment has settled, so a caller reloading its
-  //                        view in `closed` sees the final state. The overlay
-  //                        itself closes at once.
   function open(items, index, handlers) {
     if (!items.length) return;
-    // Opening over an open player ends that session first, which settles its
-    // `closed()` and clears its failure notice.
     if (session) close();
     session = {
       items: items.slice(),
@@ -258,10 +450,15 @@ export function createPlayer({ root, playerName }) {
       handlers,
       busy: false,
       notifyWhenIdle: false,
+      endedPending: false,
+      tags: [],
+      knownTags: [],
+      tagsLoaded: false,
     };
     root.classList.remove("hidden");
     doc.addEventListener("keydown", onKeydown);
     updateControls();
+    loadCurrentTags();
     if (fileAccess !== null) {
       loadCurrent();
       return;
@@ -279,19 +476,19 @@ export function createPlayer({ root, playerName }) {
     const s = session;
     if (!s) return;
     session = null;
+    tagTicket += 1;
     video.pause();
     video.removeAttribute("src");
     video.load();
     clearNotice();
     failure.classList.add("hidden");
+    tagBar.reset();
     root.classList.add("hidden");
     doc.removeEventListener("keydown", onKeydown);
     if (s.busy) s.notifyWhenIdle = true;
     else s.handlers.closed?.();
   }
 
-  // The caller may only learn the external player's name after the overlay
-  // was made, or even opened; this renames its button in place.
   function setPlayerName(name) {
     external.textContent = name || "Player";
   }

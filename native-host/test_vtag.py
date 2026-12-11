@@ -159,10 +159,6 @@ class VtagTest(unittest.TestCase):
         self.assertEqual(opened, [("hard › ch", "dance")])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FavoriteLinksTest(unittest.TestCase):
     """Each group folder shows its favorite videos first, as links in FAVORITES_DIR."""
 
@@ -295,3 +291,55 @@ class FavoriteLinksTest(unittest.TestCase):
         finally:
             vtag.write_favorite_links = original
         self.assertEqual(vtag.tags_of(self.db, v), ["favorite"])
+
+    def test_nested_favorite_next_to_library_links_in_site_folder_and_cleans_up(self):
+        v = self.outside("othersite/carol/old_carol/a.ts")
+
+        self.favorite(v)
+
+        link = self.root.parent / "othersite" / vtag.FAVORITES_DIR / "a.ts"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "../carol/old_carol/a.ts")
+        self.assertFalse((self.root.parent / "othersite" / "carol" / vtag.FAVORITES_DIR).exists())
+
+        self.favorite(v, on=False)
+        self.assertFalse(link.parent.exists())
+
+    def test_existing_regular_file_in_favorites_folder_is_not_overwritten(self):
+        v = self.video("group d/alice/a.mp4")
+        fav_dir = self.folder("group d")
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        real_file = fav_dir / "a.mp4"
+        real_file.write_text("keep me")
+
+        self.favorite(v)
+
+        self.assertEqual(real_file.read_text(), "keep me")
+        self.assertFalse(real_file.is_symlink())
+        self.assertTrue((fav_dir / "a (2).mp4").is_symlink())
+
+    def test_symlinked_root_resolves_collections_and_favorite_links(self):
+        link_root = Path(self.tmp.name) / "library-link"
+        self.root.mkdir(parents=True, exist_ok=True)
+        link_root.symlink_to(self.root, target_is_directory=True)
+        vtag.ROOT = link_root
+        v = self.video("group d/alice/a.mp4")
+
+        self.favorite(str(link_root / "group d/alice/a.mp4"))
+
+        self.assertEqual(vtag.collection(v), "group d")
+        self.assertTrue((self.folder("group d") / "a.mp4").is_symlink())
+
+    def test_playlist_path_rejects_traversal_segments(self):
+        for bad in ("", ".", ".."):
+            with self.assertRaises(vtag.VtagError):
+                vtag.playlist_path(bad, "favorite")
+            with self.assertRaises(vtag.VtagError):
+                vtag.playlist_path("group a", bad)
+
+    def test_lookup_of_deleted_untagged_file_returns_none_instead_of_crashing(self):
+        self.assertEqual(vtag.tags_of(self.db, str(self.root / "group d/alice/gone.mp4")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

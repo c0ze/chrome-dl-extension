@@ -104,6 +104,8 @@ def lookup(db, path):
     row = db.execute("SELECT id FROM files WHERE path = ?", (path,)).fetchone()
     if row:
         return row[0], None, None
+    if not os.path.exists(path):
+        return None, None, None
     size, fp = fingerprint(path)
     for fid, old in db.execute("SELECT id, path FROM files WHERE fp = ?", (fp,)).fetchall():
         if not os.path.exists(old):
@@ -160,7 +162,7 @@ def all_tags(db):
 def collection(path):
     """First folder under ROOT ("group c"), or OTHER."""
     try:
-        parts = Path(path).relative_to(ROOT).parts
+        parts = Path(path).resolve().relative_to(Path(ROOT).resolve()).parts
     except ValueError:
         return OTHER
     return parts[0] if len(parts) > 1 else OTHER
@@ -183,7 +185,10 @@ def groups(db, first=None):
 
 def playlist_path(coll, tag, out_dir=None):
     safe = lambda s: s.replace("/", "∕")
-    return Path(out_dir or PLAYLIST_DIR) / safe(coll) / (safe(tag) + ".m3u")
+    safe_coll, safe_tag = safe(coll), safe(tag)
+    if not safe_coll or safe_coll in {".", ".."} or not safe_tag or safe_tag in {".", ".."}:
+        raise VtagError("Invalid collection or tag name")
+    return Path(out_dir or PLAYLIST_DIR) / safe_coll / (safe_tag + ".m3u")
 
 
 def write_playlists(db, out_dir=None):
@@ -200,15 +205,22 @@ def write_playlists(db, out_dir=None):
         for p in paths:
             if os.path.exists(p):
                 lines += [f"#EXTINF:-1,{Path(p).stem}", p]
-        tmp = pl.with_name(pl.name + ".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        tmp.replace(pl)
+        tmp = pl.with_name(f"{pl.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            tmp.replace(pl)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     for old in out_dir.rglob("*.m3u"):
         if old not in keep:
-            old.unlink()
+            old.unlink(missing_ok=True)
     for d in out_dir.iterdir():
         if d.is_dir() and not any(d.iterdir()):
-            d.rmdir()
+            try:
+                d.rmdir()
+            except OSError:
+                pass
 
 
 def link_name(path, taken):
@@ -226,16 +238,16 @@ def favorites_folder(root, path):
     library (ROOT/<group>/<handle>/...), or, for a video in a site folder next
     to the library (ROOT/../<site>/<handle>/...), that site folder. A video not
     in a handle folder has none."""
-    path = Path(path)
+    root = Path(root).resolve()
+    path = Path(path).resolve()
     try:
         parts = path.relative_to(root).parts
     except ValueError:
-        above = path.parent.parent
         try:
-            beside = len(above.relative_to(root.parent).parts) > 0
+            parts = path.relative_to(root.parent).parts
         except ValueError:
-            beside = False
-        return above if beside else None
+            return None
+        return root.parent / parts[0] if len(parts) >= 3 else None
     return root / parts[0] if len(parts) >= 3 else None
 
 
@@ -243,7 +255,7 @@ def write_favorite_links(db, root=None):
     """Make each FAVORITES_DIR hold exactly one link per favorite video below
     it (see favorites_folder). Only links are ever created or deleted there;
     anything else in the folder is left alone."""
-    root = Path(root or ROOT)
+    root = Path(root or ROOT).resolve()
     wanted = {}
     for (coll, tag), paths in groups(db).items():
         if tag != FAVORITE:
@@ -254,7 +266,8 @@ def write_favorite_links(db, root=None):
                 wanted.setdefault(folder / FAVORITES_DIR, []).append(p)
     present = {d for base in (root, root.parent) for d in base.glob(f"*/{FAVORITES_DIR}") if d.is_dir()}
     for folder in sorted(set(wanted) | present):
-        taken, links = set(), {}
+        taken = {entry.name for entry in folder.iterdir() if not entry.is_symlink()} if folder.is_dir() else set()
+        links = {}
         for p in sorted(wanted.get(folder, [])):
             links[link_name(p, taken)] = os.path.relpath(p, folder)
         if links:
@@ -263,12 +276,16 @@ def write_favorite_links(db, root=None):
             continue
         for entry in folder.iterdir():
             if entry.is_symlink() and os.readlink(entry) != links.get(entry.name):
-                entry.unlink()
+                entry.unlink(missing_ok=True)
         for name, target in links.items():
-            if not (folder / name).is_symlink():
-                (folder / name).symlink_to(target)
+            link = folder / name
+            if not link.is_symlink() and not link.exists():
+                link.symlink_to(target)
         if not links and not any(folder.iterdir()):
-            folder.rmdir()
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
 
 
 def publish(db):
@@ -300,8 +317,17 @@ def current_file():
 
 
 def notify(summary, body=""):
-    subprocess.run(["notify-send", "-a", "vtag", "-i", "haruna", "-t", "2500",
-                    summary, body], check=False)
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "vtag", "-i", "haruna", "-t", "2500", "--", summary, body],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def menu(cmd, *args):

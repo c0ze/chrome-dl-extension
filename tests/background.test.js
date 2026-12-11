@@ -642,3 +642,106 @@ test("a scan that follows a finished one starts a new return point", async () =>
   assert.equal(world.tabs.get(7).url, "https://x.com/alice/with_replies?s=9", "its own start page, not the first scan's");
   assert.equal(world.tabs.get(7).scrollY, 90);
 });
+
+test("Scan Again with full:true runs a full two-tab scan from the top even on the Media tab", async () => {
+  const world = makeWorld({ tabUrl: MEDIA, scrollY: 1500, pages: { [plain(POSTS)]: ["p1"], [plain(MEDIA)]: ["m1"] } });
+  await load(world);
+  const key = "profileBatch:1:full";
+
+  let answer;
+  const answered = new Promise((resolve) => (answer = resolve));
+  world.listeners.message({ type: "rescan-profile", key, tabId: 7, username: "alice", url: MEDIA, full: true }, {}, answer);
+  let response = null;
+  answered.then((value) => (response = value));
+  await until(() => response, "the answer");
+  await until(() => settledRecord(world, key), "the scan result");
+
+  assert.equal(response.continuation, false);
+  assert.deepEqual(world.chunks.map((chunk) => [plain(chunk.url), chunk.scrollY]), [
+    [plain(POSTS), 0],
+    [plain(MEDIA), 0],
+  ]);
+  const record = settledRecord(world, key);
+  assert.equal(record.continuation, undefined);
+  assert.deepEqual(record.urls, ["p1", "m1"]);
+  assert.equal(world.tabs.get(7).url, MEDIA);
+  assert.equal(world.tabs.get(7).scrollY, 1500);
+});
+
+test("right-clicking a link inside download.html still opens the picker for that link", async () => {
+  const pickerUrl = `${EXTENSION}download.html`;
+  const world = makeWorld({ tabUrl: pickerUrl });
+  await load(world);
+
+  world.listeners.menu(
+    { menuItemId: "download-with-ytdlp", linkUrl: "https://x.com/alice/status/1001", pageUrl: pickerUrl },
+    { id: 7, url: pickerUrl, windowId: 1, index: 0 }
+  );
+  await until(() => world.created.length === 1, "the picker");
+
+  const params = new URL(world.created[0].url).searchParams;
+  assert.equal(params.get("url"), "https://x.com/alice/status/1001");
+  assert.equal(params.has("auto"), false);
+});
+
+test("update-badge sets toolbar badge text and color from queue totals", async () => {
+  const world = makeWorld({ tabUrl: POSTS });
+  const badges = [];
+  const colors = [];
+  world.chrome.action.setBadgeText = async (arg) => badges.push(arg.text);
+  world.chrome.action.setBadgeBackgroundColor = async (arg) => colors.push(arg.color);
+  await load(world);
+
+  const send = (payload) =>
+    new Promise((resolve) => world.listeners.message(payload, {}, resolve));
+
+  await send({ type: "update-badge", active: 1, queued: 2, failed: 0 });
+  await send({ type: "update-badge", active: 0, queued: 0, failed: 4 });
+  await send({ type: "update-badge", active: 0, queued: 0, failed: 0 });
+
+  assert.deepEqual(badges, ["3", "4", ""]);
+  assert.deepEqual(colors, ["#c86e33", "#9f2f1e"]);
+});
+
+test("update-badge refreshes from the native host after the dashboard closes and clears when idle", async () => {
+  const world = makeWorld({ tabUrl: POSTS });
+  const badges = [];
+  const colors = [];
+  const hostCalls = [];
+  let pickerOpen = false;
+  let hostReply = { ok: true, active_count: 0, queued_count: 0, failed_count: 0, jobs: [] };
+
+  world.chrome.action.setBadgeText = async (arg) => badges.push(arg.text);
+  world.chrome.action.setBadgeBackgroundColor = async (arg) => colors.push(arg.color);
+  world.chrome.runtime.getContexts = async () =>
+    pickerOpen ? [{ documentUrl: `${EXTENSION}download.html`, tabId: 9, windowId: 1 }] : [];
+  world.chrome.runtime.sendNativeMessage = (_host, payload, callback) => {
+    hostCalls.push(payload);
+    callback(hostReply);
+  };
+  await load(world);
+
+  const send = (payload) =>
+    new Promise((resolve) => world.listeners.message(payload, {}, resolve));
+
+  // While the dashboard is open, the background fallback stays quiet.
+  pickerOpen = true;
+  await send({ type: "update-badge", active: 1, queued: 1, failed: 0 });
+  mock.timers.tick(10000);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(hostCalls, [], "does not duplicate polling while dashboard is open");
+
+  // Once the dashboard closes, the background timer checks the host and updates/clears the badge.
+  pickerOpen = false;
+  hostReply = { ok: true, active_count: 0, queued_count: 0, failed_count: 1, jobs: [] };
+  await send({ type: "update-badge", active: 1, queued: 0, failed: 0 });
+  mock.timers.tick(10000);
+  await until(() => badges.at(-1) === "1" && colors.at(-1) === "#9f2f1e", "badge switched to failed count");
+  assert.deepEqual(hostCalls, [{ type: "get_downloads" }]);
+
+  // No more background polling once active + queued reached 0.
+  mock.timers.tick(20000);
+  await Promise.resolve();
+  assert.equal(hostCalls.length, 1);
+});

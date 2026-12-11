@@ -10,11 +10,11 @@ const settle = async () => {
 
 const FAVORITES = () => [
   { path: "/srv/archive/group a/alice/1.mp4", relative: "group a/alice/1.mp4", name: "1.mp4", handle: "alice",
-    exists: true, added: "2026-01-01 10:00:00", thumb: "k1" },
+    profile_url: "https://x.com/alice", exists: true, added: "2026-01-01 10:00:00", thumb: "k1" },
   { path: "/srv/archive/group a/bob/2.mp4", relative: "group a/bob/2.mp4", name: "2.mp4", handle: "bob",
-    exists: false, added: "2026-01-02 10:00:00", thumb: "k2" },
+    profile_url: "https://x.com/bob", exists: false, added: "2026-01-02 10:00:00", thumb: "k2" },
   { path: "/srv/archive/group a/bob/3.mp4", relative: "group a/bob/3.mp4", name: "3.mp4", handle: "bob",
-    exists: true, added: "2026-01-03 10:00:00", thumb: "k3" },
+    profile_url: "https://x.com/bob", exists: true, added: "2026-01-03 10:00:00", thumb: "k3" },
 ];
 
 // The favorites view over a fake host and a fake player that records how it
@@ -44,6 +44,7 @@ async function setup({ confirm = true, fail = {}, hold = {}, favorites = {} } = 
       return { ok: true, items: favorites[payload.group] || FAVORITES() };
     }
     if (payload.type === "get_favorite_thumbnails") return { ok: true, thumbs: {} };
+    if (payload.type === "get_removed") return { ok: true, items: [], total: 0 };
     if (payload.type === "set_favorite") return { ok: true, favorite: payload.favorite };
     return { ok: true, removed: 1 };
   };
@@ -234,15 +235,44 @@ test("an answer for a view that was left cannot replace the one on screen", asyn
 });
 
 test("a failed answer for a view that was left shows no message", async () => {
-  let release;
-  const slow = new Promise((resolve) => (release = resolve));
-  const page = await setup({ hold: { "group a": slow }, favorites: { "group b": OTHER } });
-  page.views.showFavorites("group b");
-  await page.settle();
-  page.host.length = 0;
-  release();
-  await page.settle();
-  assert.deepEqual(page.messages, []);
+  const dom = new JSDOM(
+    `<!doctype html><p id="label"></p><p id="summary"></p><div id="controls"></div>
+     <div id="list"></div><div id="view" class="hidden"></div><button id="removed"></button>`,
+    { url: "http://localhost/" }
+  );
+  global.window = dom.window;
+  global.document = dom.window.document;
+  const $ = (id) => dom.window.document.getElementById(id);
+  let failGroupA;
+  const groupAGate = new Promise((_resolve, reject) => (failGroupA = reject));
+  const messages = [];
+  const views = initLibraryViews({
+    callHost: async (payload) => {
+      if (payload.type === "get_favorites" && payload.group === "group a") {
+        await groupAGate;
+      }
+      if (payload.type === "get_favorites") return { ok: true, items: OTHER };
+      return { ok: true, thumbs: {} };
+    },
+    showMessage: (kind, text) => messages.push([kind, text]),
+    elements: {
+      libraryView: $("view"),
+      downloadList: $("list"),
+      downloadControls: $("controls"),
+      dashboardSummary: $("summary"),
+      dashboardLabel: $("label"),
+      removedButton: $("removed"),
+    },
+    onChanged: () => {},
+    getPlayer: () => ({ open: () => {} }),
+    getPlayerName: () => "Haruna",
+  });
+  views.showFavorites("group a");
+  views.showFavorites("group b");
+  await settle();
+  failGroupA(new Error("boom"));
+  await settle();
+  assert.deepEqual(messages, []);
 });
 
 test("opening a favorites view closes an open player first", async () => {
@@ -262,11 +292,15 @@ test("opening a favorites view closes an open player first", async () => {
 
 test("a favorite outside the library only plays: no Favorite, Remove, Folder or external player", async () => {
   const outside = {
-    path: "/elsewhere/clips/c.mp4", relative: "", name: "c.mp4", handle: "clips",
+    path: "/elsewhere/clips/c.mp4", relative: "", name: "c.mp4", handle: "clips", profile_url: null,
     exists: true, added: "2026-01-05 10:00:00", thumb: "k5",
   };
-  const page = await setup({ favorites: { "group a": [outside, ...FAVORITES().slice(0, 1)] } });
-  const [loose, inside] = page.tiles();
+  const fbManaged = {
+    path: "/srv/archive/group a/fbpage/fb.mp4", relative: "group a/fbpage/fb.mp4", name: "fb.mp4", handle: "fbpage",
+    profile_url: null, exists: true, added: "2026-01-06 10:00:00", thumb: "k6",
+  };
+  const page = await setup({ favorites: { "group a": [outside, fbManaged, ...FAVORITES().slice(0, 1)] } });
+  const [loose, fb, inside] = page.tiles();
 
   assert.deepEqual([...loose.querySelectorAll("button")].map((b) => b.textContent), ["Play"]);
   assert.match(loose.textContent, /Manage this video in its own folder\./);
@@ -276,4 +310,120 @@ test("a favorite outside the library only plays: no Favorite, Remove, Folder or 
   page.button(loose, "Play").click();
   assert.equal(page.opened[0].items[0].managed, false);
   assert.equal(page.opened[0].items[1].managed, true);
+  assert.equal(page.opened[0].items[1].profileUrl, null, "non-X library favorite passes null profileUrl to player");
+  assert.equal(page.opened[0].items[2].profileUrl, "https://x.com/alice");
+  const thumbPaths = page.host
+    .filter((payload) => payload.type === "get_favorite_thumbnails")
+    .flatMap((payload) => payload.paths);
+  assert.deepEqual(thumbPaths, ["group a/fbpage/fb.mp4", "group a/alice/1.mp4"], "unmanaged favorite with empty relative path is not requested");
+  assert.equal(loose.querySelector(".download-meta a"), null, "outside-library favorite handle is not linked to X");
+  assert.equal(fb.querySelector(".download-meta a"), null, "managed non-X favorite handle is not linked to X");
+  const insideLink = inside.querySelector(".download-meta a");
+  assert.ok(insideLink, "managed X favorite handle links to X profile");
+  assert.equal(insideLink.textContent, "@alice");
+  assert.equal(insideLink.href, "https://x.com/alice");
+});
+
+test("Removed view links only items with verified X URLs and disables Show More while searching", async () => {
+  const dom = new JSDOM(
+    `<!doctype html><p id="label"></p><p id="summary"></p><div id="controls"></div>
+     <div id="list"></div><div id="view" class="hidden"></div><button id="removed"></button>`,
+    { url: "http://localhost/" }
+  );
+  global.window = dom.window;
+  global.document = dom.window.document;
+  const $ = (id) => dom.window.document.getElementById(id);
+
+  const calls = [];
+  let releaseBob;
+  const bobGate = new Promise((resolve) => (releaseBob = resolve));
+  const views = initLibraryViews({
+    callHost: async (payload) => {
+      calls.push(payload);
+      if (payload.type === "get_removed") {
+        if (payload.query === "bob") {
+          await bobGate;
+          return {
+            ok: true,
+            total: 1,
+            items: [
+              { id: "b".repeat(32), handle: "bob", group: "group a", name: "bob.mp4",
+                size: 100, duration: 5, removed_at: "2026-01-02 10:00:00", reason: "removed", url: "https://x.com/bob/status/2" },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          total: 2,
+          items: [
+            { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", handle: "alice", group: "group a", name: "alice.mp4",
+              size: 100, duration: 5, removed_at: "2026-01-01 10:00:00", reason: "removed", url: null },
+          ],
+        };
+      }
+      return { ok: true, thumbs: {} };
+    },
+    showMessage: () => {},
+    elements: {
+      libraryView: $("view"),
+      downloadList: $("list"),
+      downloadControls: $("controls"),
+      dashboardSummary: $("summary"),
+      dashboardLabel: $("label"),
+      removedButton: $("removed"),
+    },
+    onChanged: () => {},
+    getPlayer: () => ({ open: () => {} }),
+    getPlayerName: () => "Haruna",
+  });
+
+  $("removed").click();
+  await settle();
+
+  const view = $("view");
+  assert.equal(view.querySelector(".download-meta a"), null, "removed item without URL is not linked to X");
+  const showMore = [...view.querySelectorAll("button")].find((b) => b.textContent.startsWith("Show More"));
+  assert.ok(showMore, "Show More button shown when more pages exist");
+  assert.equal(showMore.disabled, false);
+
+  const search = view.querySelector(".removed-search");
+  search.value = "bob";
+  search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  assert.equal(showMore.disabled, true, "Show More disables immediately while new query is debouncing");
+  showMore.click();
+
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  showMore.click(); // Still loading bob page 0; must not cancel it or request offset 1.
+
+  releaseBob();
+  await settle();
+
+  const removedCalls = calls.filter((c) => c.type === "get_removed");
+  assert.deepEqual(
+    removedCalls.map((c) => [c.query, c.offset]),
+    [["", 0], ["bob", 0]],
+    "Show More did not issue a mixed-query offset call or cancel the first page of the new query"
+  );
+  const bobLink = view.querySelector(".download-meta a");
+  assert.ok(bobLink, "removed item with verified X URL links to X profile");
+  assert.equal(bobLink.href, "https://x.com/bob");
+  void views;
+});
+
+test("Removed view search sends query to get_removed without tearing down the search input", async () => {
+  const page = await setup();
+  const removedBtn = global.document.getElementById("removed");
+  removedBtn.click();
+  await page.settle();
+
+  const search = page.view.querySelector(".removed-search");
+  assert.ok(search, "removed search input is rendered");
+  search.value = "alice";
+  search.dispatchEvent(new global.window.Event("input", { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  await page.settle();
+
+  const queries = page.host.filter((msg) => msg.type === "get_removed").map((msg) => msg.query);
+  assert.equal(queries.at(-1), "alice");
+  assert.equal(page.view.querySelector(".removed-search"), search, "same input node kept across re-render");
 });

@@ -67,9 +67,13 @@ def thumbnail_key(relative_path: str) -> str:
 def write_json(path: Path, payload: dict[str, Any]) -> None:
     temp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle)
-    temp_path.replace(path)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        temp_path.replace(path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -304,6 +308,11 @@ def fingerprint_video(path: Path, duration: float, thumbnail: Path | None = None
             return None
         if frame.returncode != 0 or len(frame.stdout) < 72:
             return None
+        if index == 0 and thumbnail is not None and thumbnail.is_file():
+            try:
+                thumbnail.chmod(PRIVATE_FILE_MODE)
+            except OSError:
+                pass
         hashes.append(difference_hash(frame.stdout[:72]))
     return hashes
 
@@ -434,7 +443,9 @@ def find_duplicates(root: Path, files: dict[str, dict[str, Any]], state_dir: Pat
             {"kind": "similar", "files": [file_for_report(path, facts) for path, facts in ordered(members)]}
         )
 
-    # The extra copies of an identical set have no frame of their own yet.
+    # Regenerate any missing thumbnails: identical sets only frame the kept copy,
+    # and a similar file fingerprinted on an earlier scan may have had its
+    # thumbnail pruned when it had no duplicate then.
     for group in report:
         if group["kind"] == "identical":
             kept = thumbs / f"{group['files'][0]['thumb']}.jpg"
@@ -443,6 +454,11 @@ def find_duplicates(root: Path, files: dict[str, dict[str, Any]], state_dir: Pat
                 fingerprint_video(root / first["path"], healthy[first["path"]]["duration"], kept)
             for file in group["files"][1:]:
                 file["thumb"] = group["files"][0]["thumb"]
+        else:
+            for file in group["files"]:
+                thumb = thumbs / f"{file['thumb']}.jpg"
+                if not thumb.exists():
+                    fingerprint_video(root / file["path"], healthy[file["path"]]["duration"], thumb)
 
     # Biggest waste first.
     report.sort(key=lambda group: -sum(file["size"] for file in group["files"][1:]))
@@ -536,14 +552,23 @@ def prune_thumbnails(state_dir: Path, report: dict[str, Any]) -> None:
         pass
 
 
-def run_scan_process(root: Path, state_dir: Path) -> int:
-    """Entry point of the scan process: one scan at a time, failures recorded."""
+def open_lock_fd(state_dir: Path) -> int:
     state_dir.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
-    with open(lock_path(state_dir), "a", encoding="utf-8") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return 0  # Another scan is running.
+    return os.open(lock_path(state_dir), os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE_MODE)
+
+
+def run_scan_process(root: Path, state_dir: Path, lock_fd: int | None = None) -> int:
+    """Entry point of the scan process: one scan at a time, failures recorded."""
+    if lock_fd is not None:
+        lock = os.fdopen(lock_fd, "a", encoding="utf-8")
+    else:
+        lock = os.fdopen(open_lock_fd(state_dir), "a", encoding="utf-8")
+    with lock:
+        if lock_fd is None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return 0  # Another scan is running.
         try:
             scan_library(root, state_dir)
             return 0
@@ -557,10 +582,13 @@ def run_scan_process(root: Path, state_dir: Path) -> int:
 
 def scan_is_running(state_dir: Path) -> bool:
     """Whether a scan process holds the scan lock right now."""
+    path = lock_path(state_dir)
+    if not path.exists():
+        return False
     try:
-        with open(lock_path(state_dir), "a", encoding="utf-8") as lock:
+        with open(path, "rb") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except OSError:
                 return True
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -593,21 +621,30 @@ def start_scan(root: Path, state_dir: Path) -> dict[str, Any]:
     for tool in ("ffprobe", "ffmpeg"):
         if not shutil.which(tool):
             return {"ok": False, "error": f"The library check needs {tool}, which is not installed."}
-    if scan_is_running(state_dir):
-        return {"ok": True, "already_running": True}
 
-    state_dir.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
-    write_json(
-        status_path(state_dir),
-        {"state": "running", "stage": "Starting", "done": 0, "total": 0, "started_at": time.strftime("%Y-%m-%d %H:%M:%S")},
-    )
-    subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "--scan", str(root), str(state_dir)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    # Hold the exclusive lock before spawning and hand the descriptor to the
+    # child so an immediate status poll never sees a gap before the child starts.
+    fd = open_lock_fd(state_dir)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"ok": True, "already_running": True}
+
+        write_json(
+            status_path(state_dir),
+            {"state": "running", "stage": "Starting", "done": 0, "total": 0, "started_at": time.strftime("%Y-%m-%d %H:%M:%S")},
+        )
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--scan", str(root), str(state_dir), "--lock-fd", str(fd)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            pass_fds=(fd,),
+        )
+    finally:
+        os.close(fd)
     return {"ok": True, "already_running": False}
 
 
@@ -615,7 +652,13 @@ def library_file(root: Path, relative_path: Any) -> Path:
     """The file a report path names, refusing anything outside the library."""
     text = str(relative_path or "")
     parts = Path(text).parts
-    if not text or os.path.isabs(text) or ".." in parts or any(part.startswith(SKIP_PREFIXES) for part in parts):
+    if (
+        not text
+        or os.path.isabs(text)
+        or ".." in parts
+        or any(part.startswith(SKIP_PREFIXES) for part in parts[:-1])
+        or parts[-1].startswith(".")
+    ):
         raise ValueError("That path is not a video in the library.")
     path = root / text
     if os.path.splitext(text)[1].lower() not in VIDEO_SUFFIXES or path.is_symlink():
@@ -639,19 +682,27 @@ def inside_library(root: Path, video: Path) -> bool:
 
 
 def forget_files(state_dir: Path, gone: set[str]) -> None:
-    index = load_index(state_dir)
-    for path in gone:
-        index["files"].pop(path, None)
-    report = index["report"]
-    report["broken"] = [item for item in report["broken"] if item["path"] not in gone]
-    groups = []
-    for group in report["groups"]:
-        files = [file for file in group["files"] if file["path"] not in gone]
-        if len(files) > 1:
-            groups.append({**group, "files": files})
-    report["groups"] = groups
-    report["scanned"] = len(index["files"])
-    write_json(index_path(state_dir), index)
+    if not index_path(state_dir).exists():
+        return
+    with os.fdopen(open_lock_fd(state_dir), "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # A scan is writing a fresh index; do not race with it.
+            return
+        index = load_index(state_dir)
+        for path in gone:
+            index["files"].pop(path, None)
+        report = index["report"]
+        report["broken"] = [item for item in report["broken"] if item["path"] not in gone]
+        groups = []
+        for group in report["groups"]:
+            files = [file for file in group["files"] if file["path"] not in gone]
+            if len(files) > 1:
+                groups.append({**group, "files": files})
+        report["groups"] = groups
+        report["scanned"] = len(index["files"])
+        write_json(index_path(state_dir), index)
 
 
 def report_page(state_dir: Path, kind: str, offset: int, limit: int) -> dict[str, Any]:
@@ -671,6 +722,8 @@ def extra_identical_files(state_dir: Path) -> list[str]:
 def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "--scan":
         return run_scan_process(Path(argv[2]), Path(argv[3]))
+    if len(argv) == 6 and argv[1] == "--scan" and argv[4] == "--lock-fd" and argv[5].isdigit():
+        return run_scan_process(Path(argv[2]), Path(argv[3]), lock_fd=int(argv[5]))
     print("usage: library_check.py --scan <library root> <state dir>", file=sys.stderr)
     return 2
 

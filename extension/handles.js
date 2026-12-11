@@ -25,8 +25,10 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
   // no other action finishing can free it; `working()` is either.
   let busy = false;
   let checkRunning = false;
+  let stopRequested = false;
   const working = () => busy || checkRunning;
   let progressText = "";
+  let loadError = "";
   let libraryRoot = "";
   // Lower-cased handles: the ones in the check that is running, the ones whose
   // latest check since this page opened read everything it had to and found
@@ -248,13 +250,38 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
       (group.pending ? `, ${group.pending} with new` : "") +
       (staleCount ? `, ${staleCount} stale` : "") +
       (favoriteCount ? `, ★ ${favoriteCount}` : "");
-    const check = makeButton("Check", `Check the ${live.length} handles in this group that are not stale`, "button-muted-small group-check", (event) => {
-      event.preventDefault();
-      void checkHandles(live);
-    });
+    const withNew = group.handles.filter((entry) => entry.pending_count);
     summary.append(label, counts);
-    if (live.length) {
-      summary.append(check);
+    if (withNew.length || live.length) {
+      const controls = document.createElement("span");
+      controls.className = "group-check-controls";
+      if (withNew.length) {
+        controls.append(
+          makeButton(
+            "Download All",
+            `Queue new videos for all ${withNew.length} handles in ${group.group || "the library"}`,
+            "",
+            (event) => {
+              event.preventDefault();
+              void downloadGroupPending(withNew, group.group);
+            }
+          )
+        );
+      }
+      if (live.length) {
+        controls.append(
+          makeButton(
+            "Check",
+            `Check the ${live.length} handles in this group that are not stale`,
+            "button-muted-small",
+            (event) => {
+              event.preventDefault();
+              void checkHandles(live);
+            }
+          )
+        );
+      }
+      summary.append(controls);
     }
 
     const items = document.createElement("div");
@@ -299,6 +326,10 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
       button.disabled = working();
     }
     elements.checkAllButton.disabled = working() || !handles.length;
+    if (elements.stopCheckButton) {
+      elements.stopCheckButton.classList.toggle("hidden", !checkRunning);
+      elements.stopCheckButton.disabled = stopRequested;
+    }
     elements.handleList.textContent = "";
 
     elements.handleGroups.textContent = "";
@@ -311,6 +342,7 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
     const withNew = handles.filter((entry) => entry.pending_count).length;
     elements.handlesSummary.textContent =
       progressText ||
+      loadError ||
       (handles.length
         ? `${handles.length} handles${withNew ? `, ${withNew} with new videos` : ""}`
         : "No handles yet");
@@ -356,15 +388,19 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
       handles = Array.isArray(response.handles) ? response.handles : [];
       groups = Array.isArray(response.groups) ? response.groups : [];
       libraryRoot = typeof response.library_root === "string" ? response.library_root : "";
-      const favorites = await callHost({ type: "get_favorites" });
-      favoriteCounts = favorites?.ok ? favorites.groups || {} : {};
+      loadError = "";
+      try {
+        const favorites = await callHost({ type: "get_favorites" });
+        favoriteCounts = favorites?.ok ? favorites.groups || {} : {};
+      } catch (_error) {
+        favoriteCounts = {};
+      }
       onLoaded(handles, groups, libraryRoot);
     } catch (error) {
       handles = [];
-      progressText = error.message || "Handle list unavailable";
+      loadError = error.message || "Handle list unavailable";
     }
     render();
-    progressText = "";
     onChanged();
   }
 
@@ -475,6 +511,65 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
     await refresh();
   }
 
+  async function downloadGroupPending(entries, rowGroup) {
+    if (!entries.length) {
+      return;
+    }
+    if (working()) {
+      showMessage("info", "Another handle list action is still running.");
+      return;
+    }
+    busy = true;
+    let queuedVideos = 0;
+    let queuedHandles = 0;
+    const failures = [];
+    try {
+      for (const [index, entry] of entries.entries()) {
+        progressText = `Queueing ${index + 1} of ${entries.length}: @${entry.handle}`;
+        render();
+        forgetCheckResult(entry);
+        try {
+          const response = await hostAction(
+            { type: "download_handle_pending", handle: entry.handle, group: rowGroup },
+            "Could not queue the new videos."
+          );
+          queuedVideos += response.queued_count || 0;
+          queuedHandles += 1;
+        } catch (error) {
+          failures.push(`@${entry.handle}: ${error.message}`);
+        }
+      }
+    } finally {
+      busy = false;
+      progressText = "";
+    }
+    if (queuedHandles) {
+      onQueued();
+    }
+    await refresh();
+    const parts = [];
+    if (queuedHandles) {
+      parts.push(
+        `Queued ${queuedVideos} new ${queuedVideos === 1 ? "video" : "videos"} across ${queuedHandles} ${queuedHandles === 1 ? "handle" : "handles"}.`
+      );
+    }
+    if (failures.length) {
+      parts.push(`Could not queue ${failures.length} of ${entries.length}. ${failures[0]}`);
+    }
+    if (parts.length) {
+      showMessage(failures.length ? "error" : "success", parts.join(" "));
+    }
+  }
+
+  function stopCheck() {
+    if (!checkRunning || stopRequested) {
+      return;
+    }
+    stopRequested = true;
+    progressText = "Stopping after current profile…";
+    render();
+  }
+
   async function downloadPending(entry, rowGroup) {
     forgetCheckResult(entry);
     try {
@@ -539,6 +634,7 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
     // Chrome only shows the prompt for a user gesture, and a scan cannot read a
     // tab it opened itself without it.
     checkRunning = true;
+    stopRequested = false;
     // Drawn now, still inside the click: Import and Edit are off for the whole
     // wait. Updating the page does not use up the click the prompt needs.
     render();
@@ -550,6 +646,7 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
     }
     if (!granted) {
       checkRunning = false;
+      stopRequested = false;
       render();
       showMessage("error", "Checking profiles needs permission to read x.com.");
       return;
@@ -557,6 +654,8 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
 
     let found = 0;
     let partial = 0;
+    let checkedCount = 0;
+    let stopped = false;
     const failures = [];
     const staleFound = [];
     try {
@@ -566,8 +665,13 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
       }
       onChanged();
       for (const [index, entry] of entries.entries()) {
+        if (stopRequested) {
+          stopped = true;
+          break;
+        }
         progressText = `Checking ${index + 1} of ${entries.length}: @${entry.handle}`;
         render();
+        checkedCount += 1;
         try {
           const result = await checkOne(entry, staleFound);
           if (result !== null) {
@@ -583,20 +687,28 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
           failures.push(`@${entry.handle}: ${error.message}`);
         }
       }
+      if (stopRequested && checkedCount < entries.length) {
+        stopped = true;
+      }
     } finally {
       checkRunning = false;
+      stopRequested = false;
       progressText = "";
       checking.clear();
     }
 
     await refresh();
-    const parts = [
+    const parts = [];
+    if (stopped) {
+      parts.push(`Stopped after checking ${checkedCount} of ${entries.length}.`);
+    }
+    parts.push(
       found
         ? `Found ${found} new videos.`
         : partial
           ? `No new videos in what was read, but ${partial === 1 ? "a check" : `${partial} checks`} stopped before reading everything. Check again.`
-          : "No new videos.",
-    ];
+          : "No new videos."
+    );
     if (staleFound.length) {
       parts.push(
         `Gone, marked stale: ${staleFound.slice(0, 5).map((handle) => `@${handle}`).join(", ")}` +
@@ -617,6 +729,9 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
 
   elements.checkAllButton.addEventListener("click", () => {
     void checkHandles(handles.filter((entry) => !entry.stale));
+  });
+  elements.stopCheckButton?.addEventListener("click", () => {
+    stopCheck();
   });
   elements.importButton.addEventListener("click", () => {
     void importLibrary();
@@ -640,7 +755,9 @@ export function initHandles({ callHost, showMessage, onQueued, onLoaded, onChang
     refresh,
     entryFor: (handle) => findHandleEntry(handles, handle),
     checkHandles,
+    stopCheck,
     downloadPending,
+    downloadGroupPending,
     markSeen,
     // True from the start of a check that includes this handle until it ends.
     isChecking: (handle) => {

@@ -647,7 +647,7 @@ export async function profileScanChunk(options) {
       await fbSleep(900);
       // The tab may have moved on during the wait; another profile's reels
       // must not be collected under this one's name.
-      if (facebookReelsKeyFromLocation() !== facebookKey) {
+      if ((facebookReelsKeyFromLocation() || "").toLowerCase() !== facebookKey.toLowerCase()) {
         return {
           ok: false,
           error: "The page changed during the scan. Open the profile reels page again and rescan.",
@@ -967,7 +967,7 @@ export async function profileScanChunk(options) {
     await sleep(900);
     // The tab may have moved on during the wait, to another profile or to the
     // profile's other tab.
-    if (profileUsername(window.location.href) !== username || pageTab() !== startTab) {
+    if ((profileUsername(window.location.href) || "").toLowerCase() !== username.toLowerCase() || pageTab() !== startTab) {
       return {
         ok: false,
         error: "The page changed during the scan. Open the profile again and rescan.",

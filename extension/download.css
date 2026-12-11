@@ -49,12 +49,12 @@ button {
   overflow-y: auto;
 }
 
-.column-downloads > .panel:first-child,
 .column-handles .dashboard-actions {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
 
+.column-downloads > .panel:first-of-type,
 .column-handles > .panel:first-child {
   margin-top: 0;
 }
@@ -526,6 +526,15 @@ input:disabled {
   font-weight: 700;
 }
 
+.handle-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.handle-link:hover {
+  text-decoration: underline;
+}
+
 .group-summary {
   color: var(--muted);
   font-size: 0.82rem;
@@ -612,7 +621,8 @@ input:disabled {
   padding: 4px 8px;
 }
 
-.handle-tools {
+.handle-tools,
+.download-tools {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
@@ -621,16 +631,38 @@ input:disabled {
 
 .handle-tools input,
 .handle-tools select,
+.download-tools input,
+.download-tools select,
+.removed-search,
 .handle-input {
   padding: 8px 10px;
   font-size: 0.84rem;
 }
 
-.handle-tools select {
+.handle-tools select,
+.download-tools select {
   border: 1px solid rgba(33, 27, 21, 0.14);
   border-radius: 8px;
   background: rgba(255, 253, 249, 0.96);
   color: var(--ink);
+}
+
+.download-tools.hidden {
+  display: none;
+}
+
+.removed-search {
+  margin-bottom: 10px;
+}
+
+.library-view-body {
+  display: grid;
+  gap: 12px;
+}
+
+.dashboard-actions .icon-button.button-danger {
+  background: var(--danger);
+  color: white;
 }
 
 .handle-form {
@@ -885,6 +917,71 @@ input:disabled {
 .player-actions .download-action-button:disabled {
   cursor: not-allowed;
   opacity: 0.55;
+}
+
+.player-actions .button-muted-small.active {
+  background: var(--accent);
+  color: white;
+}
+
+.player-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.player-tags.hidden {
+  display: none;
+}
+
+.player-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.player-tag-chip {
+  padding: 4px 10px;
+  border: 1px solid rgba(33, 27, 21, 0.16);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.player-tag-chip.active {
+  border-color: var(--accent-strong);
+  background: var(--accent);
+  color: white;
+}
+
+.player-tag-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.player-tag-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.player-tag-input {
+  width: 140px;
+  padding: 5px 9px;
+  font-size: 0.8rem;
+}
+
+.library-player {
+  position: fixed;
+  inset: 18px;
+  height: auto;
+  margin-bottom: 0;
+  z-index: 30;
 }
 
 @media (max-width: 1250px) {

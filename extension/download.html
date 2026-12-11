@@ -94,6 +94,9 @@
             <a class="icon-button link-button" href="library.html" target="_blank" title="Find broken and duplicate videos in your download folder">
               Library Check
             </a>
+            <button id="retry-failed-button" type="button" class="icon-button hidden" title="Re-queue every failed download">
+              Retry Failed
+            </button>
             <button id="clear-button" type="button" class="icon-button" title="Take queued, failed and finished downloads off the list. Their files are kept.">
               Clear List
             </button>
@@ -105,6 +108,16 @@
               Removed
             </button>
           </div>
+        </div>
+        <div id="download-tools" class="download-tools">
+          <input id="download-search" type="search" placeholder="Filter downloads by handle, file or URL" autocomplete="off" spellcheck="false">
+          <select id="download-status-filter" title="Filter downloads by status">
+            <option value="">All statuses</option>
+            <option value="active">Running / Queued</option>
+            <option value="complete">Complete</option>
+            <option value="failed">Failed</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
         </div>
         <div id="download-list" class="download-list"></div>
         <div id="library-view" class="download-list hidden"></div>
@@ -132,6 +145,14 @@
               title="Open each profile in a background tab and look for videos you have not downloaded"
             >
               Check All
+            </button>
+            <button
+              id="stop-check-button"
+              type="button"
+              class="icon-button button-danger hidden"
+              title="Stop checking after the current profile finishes"
+            >
+              Stop
             </button>
           </div>
         </div>

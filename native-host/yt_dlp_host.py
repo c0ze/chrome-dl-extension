@@ -740,6 +740,7 @@ def get_jobs() -> dict[str, Any]:
     jobs = mark_favorites(state["jobs"])
     active_count = sum(1 for job in jobs if job.get("status") == "running")
     queued_count = sum(1 for job in jobs if job.get("status") == "queued")
+    failed_count = sum(1 for job in jobs if job.get("status") == "failed")
 
     def build_response(shown: list[dict[str, Any]]) -> dict[str, Any]:
         return {
@@ -747,6 +748,7 @@ def get_jobs() -> dict[str, Any]:
             "jobs": shown,
             "active_count": active_count,
             "queued_count": queued_count,
+            "failed_count": failed_count,
             "total_count": len(jobs),
             "truncated": len(shown) < len(jobs),
         }
@@ -765,7 +767,10 @@ def mark_favorites(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     marked = []
     for job in jobs:
         filename = str(job.get("filename") or "").strip().strip('"')
-        marked.append({**job, "favorite": bool(filename) and os.path.normpath(filename) in favorites})
+        is_fav = bool(filename) and (
+            os.path.normpath(filename) in favorites or os.path.realpath(filename) in favorites
+        )
+        marked.append({**job, "favorite": is_fav})
     return marked
 
 
@@ -836,8 +841,16 @@ def read_message() -> dict[str, Any] | None:
     return json.loads(payload.decode("utf-8"))
 
 
+MAX_NATIVE_MESSAGE_BYTES = 1024 * 1024
+
+
 def send_message(payload: dict[str, Any]) -> None:
     encoded = json.dumps(payload).encode("utf-8")
+    if len(encoded) > MAX_NATIVE_MESSAGE_BYTES:
+        log_line(f"Response exceeded Chrome native messaging limit ({len(encoded)} bytes)")
+        encoded = json.dumps(
+            {"ok": False, "error": "The native host response exceeded Chrome's 1 MB message limit."}
+        ).encode("utf-8")
     sys.stdout.buffer.write(struct.pack("<I", len(encoded)))
     sys.stdout.buffer.write(encoded)
     sys.stdout.buffer.flush()
@@ -938,13 +951,14 @@ def redact_command(command: list[str]) -> str:
 def notify(summary: str, body: str) -> None:
     try:
         subprocess.run(
-            ["notify-send", summary, body],
+            ["notify-send", "--", summary, body],
             check=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=5,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return
 
 
@@ -1395,6 +1409,11 @@ def parse_progress_line(line: str) -> dict[str, Any] | None:
     if ARCHIVE_SKIP_MARKER in stripped:
         return {"skipped": True, "status_detail": "Already downloaded"}
 
+    if stripped.startswith("[download] ") and stripped.endswith(" has already been downloaded"):
+        existing_file = stripped.removeprefix("[download] ").removesuffix(" has already been downloaded").strip()
+        if existing_file:
+            return {"filename": existing_file, "status_detail": "Already downloaded"}
+
     if stripped.startswith(FIXUP_PREFIX):
         return {"status_detail": "Finalizing file"}
 
@@ -1826,6 +1845,51 @@ def clear_download_jobs() -> dict[str, Any]:
     return response
 
 
+def retry_failed_jobs() -> dict[str, Any]:
+    """Re-queue every failed download up to the queue cap and kick the worker."""
+    now = timestamp()
+
+    def mutator(state: dict[str, Any]) -> dict[str, Any]:
+        failed = [job for job in state["jobs"] if job.get("status") == "failed"]
+        if not failed:
+            return {"ok": True, "retried": 0, "remaining_failed": 0}
+        capacity = queue_capacity(state)
+        if not capacity:
+            return queue_full_response()
+        to_retry = failed[:capacity]
+        for index, job in enumerate(to_retry):
+            queued_at = f"{now}.{index:04d}"
+            job.update(
+                {
+                    "status": "queued",
+                    "status_detail": "Queued",
+                    "progress": 0,
+                    "speed": None,
+                    "eta": None,
+                    "fragment": None,
+                    "filename": None,
+                    "error": None,
+                    "exit_code": None,
+                    "pid": None,
+                    "worker_pid": None,
+                    "worker_start_ticks": None,
+                    "run_started_at": None,
+                    "heartbeat": None,
+                    "force_requested_at": None,
+                    "queued_at": queued_at,
+                    "updated_at": now,
+                    "finished_at": None,
+                }
+            )
+        return {"ok": True, "retried": len(to_retry), "remaining_failed": len(failed) - len(to_retry)}
+
+    response = mutate_jobs(mutator)
+    if response.get("ok") and response.get("retried"):
+        clear_launch_failures()
+        launch_next_queued_job()
+    return response
+
+
 def get_download_job(job_id: str) -> dict[str, Any] | None:
     state = read_jobs_shared()
     for job in state["jobs"]:
@@ -2053,6 +2117,8 @@ def favorite_target(message: dict[str, Any]) -> Path:
     video = library_check.library_file(root, relative)
     if not video.is_file():
         raise ValueError("The video file is not there any more.")
+    if not library_check.inside_library(root, video):
+        raise ValueError("That path is not a video in the library.")
     return video
 
 
@@ -2066,6 +2132,8 @@ def favorite_thumbnails(relatives: list[Any]) -> dict[str, Any]:
             video = library_check.library_file(root, relative)
         except ValueError:
             continue
+        if not library_check.inside_library(root, video):
+            continue
         key = library_check.thumbnail_key(str(relative))
         picture = FAVORITE_THUMBS_DIR / f"{key}.jpg"
         if not picture.is_file():
@@ -2074,7 +2142,11 @@ def favorite_thumbnails(relatives: list[Any]) -> dict[str, Any]:
             made += 1
             if not curation.grab_frame(video, picture):
                 continue
-        encoded = base64.b64encode(picture.read_bytes()).decode("ascii")
+        try:
+            data = picture.read_bytes()
+        except OSError:
+            continue
+        encoded = base64.b64encode(data).decode("ascii")
         if used + len(encoded) > MAX_THUMBNAIL_RESPONSE_BYTES:
             break
         used += len(encoded)
@@ -2100,6 +2172,29 @@ def removed_thumbnails(ids: list[Any]) -> dict[str, Any]:
     return {"ok": True, "thumbs": thumbs}
 
 
+def known_x_profile_url(path: Path, handles_state: dict[str, Any]) -> str | None:
+    """X profile URL for a library video when its folder matches a known X handle."""
+    resolved = path.resolve()
+    parent_norm = os.path.normpath(str(path.parent))
+    for entry in handles_state.get("handles", {}).values():
+        username = valid_twitter_username(str(entry.get("handle") or ""))
+        if not username:
+            continue
+        for folder in entry_folders(entry):
+            folder_dir = Path(folder["base_dir"]) / folder["name"]
+            folder_norm = os.path.normpath(str(folder_dir))
+            if parent_norm == folder_norm or parent_norm.startswith(f"{folder_norm}{os.sep}"):
+                return f"https://x.com/{username}"
+            try:
+                resolved.relative_to(folder_dir.resolve())
+                return f"https://x.com/{username}"
+            except (OSError, ValueError):
+                continue
+    entry = find_handle(handles_state, path.parent.name)
+    username = valid_twitter_username(str(entry.get("handle") or "")) if entry else None
+    return f"https://x.com/{username}" if username else None
+
+
 def handle_curation_message(message_type: str, message: dict[str, Any]) -> dict[str, Any] | None:
     """Favorites and removals; None when the message is not one of them."""
     if message_type == "remove_download":
@@ -2114,10 +2209,35 @@ def handle_curation_message(message_type: str, message: dict[str, Any]) -> dict[
             on = curation.set_favorite(db, video, bool(message.get("favorite")))
         return {"ok": True, "favorite": on, "group": curation.collection_of(library_root(), video)}
 
+    if message_type == "get_video_tags":
+        video = favorite_target(message)
+        with curation.open_favorites(library_root()) as db:
+            return curation.video_tags(db, video)
+
+    if message_type == "set_video_tags":
+        tags = message.get("tags")
+        if not isinstance(tags, list):
+            raise ValueError("set_video_tags expects a tags list.")
+        video = favorite_target(message)
+        with curation.open_favorites(library_root()) as db:
+            return curation.set_video_tags(db, video, tags)
+
     if message_type == "get_favorites":
         group = message.get("group")
-        with curation.open_favorites(library_root()) as db:
-            return curation.favorites(db, library_root(), None if group is None else str(group))
+        root = library_root()
+        with curation.open_favorites(root) as db:
+            response = curation.favorites(db, root, None if group is None else str(group))
+        if group is not None and response.get("items"):
+            try:
+                handles_state = read_handles()
+            except Exception as error:  # noqa: BLE001
+                log_line(f"Could not read the handle list for favorites: {error}")
+                handles_state = default_handles_state()
+            for item in response["items"]:
+                item["profile_url"] = (
+                    known_x_profile_url(Path(item["path"]), handles_state) if item.get("relative") else None
+                )
+        return response
 
     if message_type == "get_favorite_thumbnails":
         relatives = message.get("paths")
@@ -2129,13 +2249,21 @@ def handle_curation_message(message_type: str, message: dict[str, Any]) -> dict[
         group = str(message.get("group") or "")
         with curation.open_favorites(library_root()) as db:
             curation.vtag.publish(db)
-        playlist = curation.playlist_for(group)
+        try:
+            playlist = curation.playlist_for(group)
+        except curation.vtag.VtagError:
+            return {"ok": False, "error": "That group has no favorites to play."}
         if not group or not playlist.is_file():
             return {"ok": False, "error": "That group has no favorites to play."}
         return play_video(playlist)
 
     if message_type == "get_removed":
-        return curation.removed_page(STATE_DIR, int(message.get("offset") or 0), int(message.get("limit") or 60))
+        return curation.removed_page(
+            STATE_DIR,
+            int(message.get("offset") or 0),
+            int(message.get("limit") or 60),
+            str(message.get("query") or ""),
+        )
 
     if message_type == "get_removed_thumbnails":
         ids = message.get("ids")
@@ -2218,9 +2346,12 @@ def handle_library_message(message_type: str, message: dict[str, Any]) -> dict[s
         return library_thumbnails(keys)
 
     if message_type in {"play_library_file", "open_library_folder"}:
-        video = library_check.library_file(library_root(), message.get("path"))
+        root = library_root()
+        video = library_check.library_file(root, message.get("path"))
         if not video.is_file():
             return {"ok": False, "error": "The video file is not there. Scan the library again."}
+        if not library_check.inside_library(root, video):
+            raise ValueError("That path is not a video in the library.")
         if message_type == "play_library_file":
             return play_video(video)
         open_folder(video.parent)
@@ -2297,10 +2428,118 @@ def loggable_output_line(line: str) -> str:
     return f"{match.group(1)}: not logged, see the redacted Command line above\n"
 
 
+def output_file_event(line: str, updates: dict[str, Any] | None) -> tuple[str, str] | None:
+    if not updates or not updates.get("filename"):
+        return None
+    stripped = line.strip()
+    if stripped.startswith(MERGE_PREFIX):
+        return ("merged", str(updates["filename"]))
+    if stripped.startswith(DESTINATION_PREFIX):
+        return ("destination", str(updates["filename"]))
+    if stripped.startswith("[download] ") and stripped.endswith(" has already been downloaded"):
+        return ("existing", str(updates["filename"]))
+    return None
+
+
+def collect_output_files(events: list[tuple[str, str]]) -> list[str]:
+    """Ordered, deduplicated final output files from yt-dlp output lines.
+
+    A merged file replaces intermediate format streams (``name.f<fmt>.<ext>``).
+    When any recorded file exists on disk, deleted intermediate files are dropped.
+    """
+    outputs: list[str] = []
+    for kind, raw_path in events:
+        path = str(raw_path or "").strip().strip('"').strip()
+        if not path:
+            continue
+        if kind == "merged":
+            stem_prefix = f"{Path(path).with_suffix('')}.f"
+            outputs = [item for item in outputs if not item.startswith(stem_prefix)]
+        if path not in outputs:
+            outputs.append(path)
+    existing = [item for item in outputs if Path(os.path.expanduser(item)).is_file()]
+    return existing or outputs
+
+
+def complete_job_with_files(
+    job_id: str,
+    output_files: list[str],
+    status_detail: str,
+    return_code: int,
+) -> list[str]:
+    """Mark job_id complete and split multi-video outputs into one job per file."""
+    completed_ids: list[str] = []
+    now = timestamp()
+
+    def mutator(state: dict[str, Any]) -> None:
+        for index, job in enumerate(state["jobs"]):
+            if job.get("id") != job_id:
+                continue
+            if job.get("status") == "cancelled":
+                return
+            if WORKER_ATTEMPT is not None and job.get("attempt") != WORKER_ATTEMPT:
+                return
+
+            job.pop("output_files", None)
+            updates: dict[str, Any] = {
+                "status": "complete",
+                "status_detail": status_detail,
+                "progress": 100,
+                "exit_code": return_code,
+                "finished_at": now,
+                "updated_at": now,
+                "heartbeat": time.time(),
+            }
+            if output_files:
+                updates["filename"] = output_files[0]
+            job.update(updates)
+            completed_ids.append(job_id)
+
+            siblings: list[dict[str, Any]] = []
+            for extra_file in output_files[1:]:
+                sibling_id = uuid.uuid4().hex
+                siblings.append(
+                    {
+                        "id": sibling_id,
+                        "url": job.get("url"),
+                        "handle": job.get("handle"),
+                        "source": job.get("source", "extension"),
+                        "download_dir": job.get("download_dir"),
+                        "status": "complete",
+                        "status_detail": status_detail,
+                        "progress": 100,
+                        "speed": None,
+                        "eta": None,
+                        "fragment": None,
+                        "filename": extra_file,
+                        "error": None,
+                        "exit_code": return_code,
+                        "pid": None,
+                        "worker_pid": None,
+                        "worker_start_ticks": None,
+                        "queued_at": job.get("queued_at"),
+                        "started_at": job.get("started_at"),
+                        "run_started_at": job.get("run_started_at"),
+                        "updated_at": now,
+                        "finished_at": now,
+                        "heartbeat": time.time(),
+                        "thumb": False,
+                    }
+                )
+                completed_ids.append(sibling_id)
+            if siblings:
+                state["jobs"][index + 1 : index + 1] = siblings
+            return
+
+    mutate_jobs(mutator)
+    return completed_ids
+
+
 def run_yt_dlp(command: list[str], job_id: str) -> int:
     handle = open_log_stream()
     # Parsing output and tracking the process must also work when logging fails.
     cookie_hints: list[str] = []
+    file_events: list[tuple[str, str]] = []
     last_error: str | None = None
     pending: dict[str, Any] = {}
     last_written = 0.0
@@ -2326,6 +2565,9 @@ def run_yt_dlp(command: list[str], job_id: str) -> int:
             if hint and hint not in cookie_hints:
                 cookie_hints.append(hint)
             updates = parse_progress_line(line)
+            event = output_file_event(line, updates)
+            if event:
+                file_events.append(event)
             if updates and updates.get("error"):
                 last_error = updates["error"]
             progress_only = bool(updates) and is_progress_update(updates)
@@ -2361,7 +2603,13 @@ def run_yt_dlp(command: list[str], job_id: str) -> int:
             error = last_error or f"yt-dlp exited with exit code {return_code}. See {LOG_PATH}."
             update_job(job_id, {"error": "\n".join([error, *cookie_hints])})
         else:
-            update_job(job_id, {"error": None})
+            final_files = collect_output_files(file_events)
+            final_updates: dict[str, Any] = {"error": None}
+            if len(final_files) > 1:
+                final_updates["output_files"] = final_files
+            if final_files:
+                final_updates["filename"] = final_files[0]
+            update_job(job_id, final_updates)
         handle = write_log_stream(handle, f"=== Download finished with exit code {return_code} ===\n")
         return return_code
     except BaseException:
@@ -2378,9 +2626,10 @@ def run_yt_dlp(command: list[str], job_id: str) -> int:
 
 
 def run_download_worker(encoded_payload: str) -> int:
+    global WORKER_ATTEMPT
+    previous_attempt = WORKER_ATTEMPT
     try:
         payload = decode_worker_payload(encoded_payload)
-        global WORKER_ATTEMPT
         WORKER_ATTEMPT = payload.get("attempt")
         url = payload["url"]
         job_id = payload["job_id"]
@@ -2423,20 +2672,28 @@ def run_download_worker(encoded_payload: str) -> int:
             setup_failed = return_code == YT_DLP_OPTION_ERROR_EXIT_CODE
             if not setup_failed:
                 clear_launch_failures()
+            completed_ids: list[str] = []
             if return_code == 0:
                 notify("yt-dlp download complete", safe_url)
                 log_line(f"Download complete for {safe_url}")
-                skipped = bool((get_download_job(job_id) or {}).get("skipped"))
-                update_job(
-                    job_id,
-                    {
+                finished_job = get_download_job(job_id) or {}
+                output_files = list(finished_job.get("output_files") or [])
+                skipped = bool(finished_job.get("skipped")) and not output_files and not finished_job.get("filename")
+                detail = "Already downloaded" if skipped else "Complete"
+                if len(output_files) > 1:
+                    completed_ids = complete_job_with_files(job_id, output_files, detail, return_code)
+                else:
+                    completion: dict[str, Any] = {
                         "status": "complete",
-                        "status_detail": "Already downloaded" if skipped else "Complete",
+                        "status_detail": detail,
                         "progress": 100,
                         "exit_code": return_code,
                         "finished_at": timestamp(),
-                    },
-                )
+                    }
+                    if output_files:
+                        completion["filename"] = output_files[0]
+                    update_job(job_id, completion)
+                    completed_ids = [job_id]
             else:
                 notify("yt-dlp download failed", f"{safe_url}\nSee {LOG_PATH}")
                 log_line(f"Download failed for {safe_url} with exit code {return_code}")
@@ -2458,7 +2715,8 @@ def run_download_worker(encoded_payload: str) -> int:
             if return_code == 0:
                 # After the next job is launched, so a slow frame grab from a
                 # network share never holds up the queue.
-                save_job_thumbnail(job_id)
+                for completed_id in completed_ids:
+                    save_job_thumbnail(completed_id)
             return return_code
         except (OSError, subprocess.SubprocessError) as e:
             log_line(f"Subprocess error: {e}")
@@ -2499,6 +2757,8 @@ def run_download_worker(encoded_payload: str) -> int:
             pass
         record_launch_failure()
         return 1
+    finally:
+        WORKER_ATTEMPT = previous_attempt
 
 
 def start_download_job(
@@ -3259,18 +3519,31 @@ def handle_for_folder(name: str, scan: dict[str, Any]) -> str | None:
 
 def add_to_archive(ids: set[str]) -> int:
     """Record downloaded twitter video ids in yt-dlp's archive; returns how many were new."""
-    try:
-        existing = set(ARCHIVE_PATH.read_text(encoding="utf-8").split("\n"))
-    except OSError:
-        existing = set()
+    if not ids:
+        return 0
+    ensure_state()
+    with curation.file_lock(curation.archive_lock_path(ARCHIVE_PATH)):
+        try:
+            existing = set(ARCHIVE_PATH.read_text(encoding="utf-8").splitlines())
+        except OSError:
+            existing = set()
 
-    lines = sorted(f"twitter {video_id}" for video_id in ids)
-    new_lines = [line for line in lines if line not in existing]
-    if new_lines:
-        ensure_state()
-        with open_private(ARCHIVE_PATH, "a") as handle:
-            handle.write("".join(f"{line}\n" for line in new_lines))
-    return len(new_lines)
+        lines = sorted(f"twitter {video_id}" for video_id in ids)
+        new_lines = [line for line in lines if line not in existing]
+        if new_lines:
+            needs_newline = False
+            try:
+                if ARCHIVE_PATH.is_file() and ARCHIVE_PATH.stat().st_size > 0:
+                    with ARCHIVE_PATH.open("rb") as current:
+                        current.seek(-1, os.SEEK_END)
+                        needs_newline = current.read(1) != b"\n"
+            except OSError:
+                pass
+            with open_private(ARCHIVE_PATH, "a") as handle:
+                if needs_newline:
+                    handle.write("\n")
+                handle.write("".join(f"{line}\n" for line in new_lines))
+        return len(new_lines)
 
 
 def import_library() -> dict[str, Any]:
@@ -3445,13 +3718,71 @@ def update_handle(
             elif folder_in_base(entry, target_base):
                 raise ValueError(f"@{entry['handle']} already has a folder in that group.")
 
-        touched = folders if renamed else ([moving] if moving else [])
+        target = state["handles"].get(new_handle.lower()) if renamed else None
+        if target is not None:
+            # Merging into a handle that already has a place in the library.
+            target = handle_entry(state, target["handle"])
+
+        touched = list(folders) if renamed else ([moving] if moving else [])
+        if renamed and target is not None:
+            touched.extend(entry_folders(target))
         if any(handle_folder_is_busy(folder_path(folder)) for folder in touched):
             raise ValueError(f"@{entry['handle']} has downloads queued or running. Try again when they finish.")
 
+        # Validate and plan every folder move before touching the filesystem, so
+        # a collision in a later group never leaves earlier groups half-moved.
+        planned_moves: list[tuple[Path, Path]] = []
+        moved_from: set[Path] = set()
         if moving:
-            if folder_path(moving).is_dir():
-                move_folder(folder_path(moving), Path(target_base) / moving["name"])
+            src = folder_path(moving)
+            dst = Path(target_base) / moving["name"]
+            if src.is_dir():
+                if dst.exists():
+                    raise ValueError(f"{dst} already exists; nothing was moved.")
+                planned_moves.append((src, dst))
+                moved_from.add(src)
+
+        new_folders: list[dict[str, str]] = []
+        if renamed:
+            post_group_folders = [
+                {**folder, "base_dir": target_base} if folder is moving else dict(folder)
+                for folder in folders
+            ]
+            new_folders = entry_folders(target) if target is not None else []
+            for original, folder in zip(folders, post_group_folders):
+                # In each group, the old folder goes inside the new handle's folder
+                # there, which is created when the new handle has none yet.
+                home = (folder_in_base(target, folder["base_dir"]) if target is not None else None) or {
+                    "base_dir": folder["base_dir"],
+                    "name": new_handle,
+                }
+                src = folder_path(folder)
+                exists_on_disk = folder_path(original) in moved_from or src.is_dir()
+                if exists_on_disk and src != folder_path(home):
+                    dst = folder_path(home) / folder["name"]
+                    if dst.exists():
+                        raise ValueError(f"{dst} already exists; nothing was moved.")
+                    planned_moves.append((src, dst))
+                new_folders.append(home)
+
+        completed: list[tuple[Path, Path]] = []
+        try:
+            for src, dst in planned_moves:
+                move_folder(src, dst)
+                completed.append((src, dst))
+        except Exception:
+            for src, dst in reversed(completed):
+                try:
+                    dst.rename(src)
+                except OSError:
+                    pass
+                try:
+                    dst.parent.rmdir()
+                except OSError:
+                    pass
+            raise
+
+        if moving:
             moving["base_dir"] = target_base
             set_entry_folders(entry, folders)
         elif group is not None and not folders:
@@ -3462,23 +3793,6 @@ def update_handle(
             if new_handle:
                 entry["handle"] = new_handle  # Only the capitalisation changed.
             return {"ok": True, "handle": handle_for_response(entry, root)}
-
-        target = state["handles"].get(new_handle.lower())
-        if target is not None:
-            # Merging into a handle that already has a place in the library.
-            target = handle_entry(state, target["handle"])
-
-        new_folders = entry_folders(target) if target is not None else []
-        for folder in entry_folders(entry):
-            # In each group, the old folder goes inside the new handle's folder
-            # there, which is created when the new handle has none yet.
-            home = (folder_in_base(target, folder["base_dir"]) if target is not None else None) or {
-                "base_dir": folder["base_dir"],
-                "name": new_handle,
-            }
-            if folder_path(folder).is_dir():
-                move_folder(folder_path(folder), folder_path(home) / folder["name"])
-            new_folders.append(home)
 
         del state["handles"][old_key]
         if target is None:
@@ -3567,7 +3881,7 @@ def mark_handle_seen(username: str) -> dict[str, Any]:
     def mutator(state: dict[str, Any]) -> dict[str, Any]:
         entry = require_handle(state, username)
         mark_posts_known(entry, list(entry["pending"]))
-        return {"ok": True, "handle": handle_for_response(entry)}
+        return {"ok": True, "handle": handle_for_response(entry, library_root_or_none())}
 
     return mutate_handles(mutator)
 
@@ -3692,6 +4006,9 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any]:
 
     if message_type == "clear_download_jobs":
         return clear_download_jobs()
+
+    if message_type == "retry_failed_jobs":
+        return retry_failed_jobs()
 
     if message_type == "open_download_folder":
         job_id = str(message.get("job_id", "")).strip()

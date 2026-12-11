@@ -520,3 +520,251 @@ test("opening over an open player ends the first session and clears its failure"
   page.button("close").click();
   assert.deepEqual(closed, ["first", "second"]);
 });
+
+test("the player header links only items with a verified X profileUrl, leaving non-X and unmanaged titles plain", () => {
+  const page = setup({ items: [] });
+  page.player.open(
+    [
+      { path: "/srv/archive/a.mp4", title: "alice", profileUrl: "https://x.com/alice", favorite: false },
+      { path: "/srv/archive/fb.mp4", title: "fbpage", favorite: false },
+      { path: "/elsewhere/b.mp4", title: "carol", profileUrl: "https://x.com/carol", favorite: true, managed: false },
+    ],
+    0,
+    { toggleFavorite: async () => true, remove: async () => true, external: () => {} }
+  );
+
+  const link = page.root.querySelector(".player-title a");
+  assert.ok(link, "verified managed X item is a link");
+  assert.equal(link.textContent, "@alice");
+  assert.equal(link.href, "https://x.com/alice");
+  assert.equal(page.header(), "@alice · 1 of 3");
+
+  page.button("next").click();
+  assert.equal(page.root.querySelector(".player-title a"), null, "managed item without verified profileUrl is not linked");
+  assert.equal(page.header(), "@fbpage · 2 of 3");
+
+  page.button("next").click();
+  assert.equal(page.root.querySelector(".player-title a"), null, "outside-library title is not linked to X");
+  assert.equal(page.header(), "@carol · 3 of 3");
+});
+
+test("auto-next advances on ended when enabled and stops when toggled off", () => {
+  const { window, video, button, header } = setup({ index: 0 });
+  assert.equal(button("auto-next").classList.contains("active"), true);
+
+  video.dispatchEvent(new window.Event("ended"));
+  assert.ok(header().includes("2 of 3"), "auto-next advances to video 2");
+
+  button("auto-next").click();
+  assert.equal(button("auto-next").classList.contains("active"), false);
+  video.dispatchEvent(new window.Event("ended"));
+  assert.ok(header().includes("2 of 3"), "stays on video 2 when auto-next is off");
+});
+
+test("loop control cycles Off -> Loop 1 -> Loop All and wraps the playlist", () => {
+  const { window, video, button, header } = setup({ index: 2 });
+  assert.equal(button("loop").textContent, "Loop");
+  assert.equal(video.loop, false);
+
+  // Off -> Loop 1
+  button("loop").click();
+  assert.equal(button("loop").textContent, "Loop 1");
+  assert.equal(video.loop, true);
+  video.dispatchEvent(new window.Event("ended"));
+  assert.ok(header().includes("3 of 3"), "Loop 1 stays on the current video");
+
+  // Loop 1 -> Loop All
+  button("loop").click();
+  assert.equal(button("loop").textContent, "Loop All");
+  assert.equal(video.loop, false);
+  video.dispatchEvent(new window.Event("ended"));
+  assert.ok(header().includes("1 of 3"), "Loop All wraps from the last video back to the first");
+
+  // Loop All -> Off
+  button("loop").click();
+  assert.equal(button("loop").textContent, "Loop");
+  assert.equal(video.loop, false);
+});
+
+test("keyboard triage shortcuts navigate, favorite, mute, toggle playback modes, and ignore inputs", async () => {
+  const favCalls = [];
+  const removeCalls = [];
+  const { window, video, button, header, root } = setup({
+    index: 0,
+    handlers: {
+      toggleFavorite: async (item) => {
+        favCalls.push(item.path);
+        return !item.favorite;
+      },
+      remove: async (item) => {
+        removeCalls.push(item.path);
+        return true;
+      },
+      getTags: async () => ({ tags: ["dance"], known: ["dance", "outdoor"] }),
+      setTags: async (_item, tags) => ({ tags, known: ["dance", "outdoor", ...tags] }),
+    },
+  });
+  await tick();
+
+  const press = (key, target = window.document) =>
+    target.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true }));
+
+  press("ArrowRight");
+  assert.ok(header().includes("2 of 3"));
+  press("ArrowLeft");
+  assert.ok(header().includes("1 of 3"));
+
+  press("m");
+  assert.equal(video.muted, false);
+  press("M");
+  assert.equal(video.muted, true);
+
+  press("l");
+  assert.equal(button("loop").textContent, "Loop 1");
+  press("a");
+  assert.equal(button("auto-next").classList.contains("active"), false);
+
+  press("f");
+  await tick();
+  assert.deepEqual(favCalls, [PATHS[0]]);
+
+  // Typing inside the tag input must not trigger player shortcuts.
+  const tagInput = root.querySelector(".player-tag-input");
+  assert.ok(tagInput, "tag bar is visible when tag handlers are provided");
+  press("Delete", tagInput);
+  await tick();
+  assert.deepEqual(removeCalls, []);
+
+  press("Delete");
+  await tick();
+  assert.deepEqual(removeCalls, [PATHS[0]]);
+  assert.ok(header().includes("1 of 2"));
+});
+
+test("tag bar renders known tags, toggles tags, and adds new comma-separated tags", async () => {
+  const saved = [];
+  const { root } = setup({
+    index: 0,
+    handlers: {
+      getTags: async () => ({ tags: ["dance"], known: ["dance", "outdoor"], favorite: true }),
+      setTags: async (_item, tags) => {
+        saved.push(tags);
+        return { tags, known: [...new Set(["dance", "outdoor", ...tags])] };
+      },
+    },
+  });
+  await tick();
+
+  const chips = () => [...root.querySelectorAll(".player-tag-chip")];
+  assert.deepEqual(chips().map((c) => [c.textContent, c.classList.contains("active")]), [
+    ["dance", true],
+    ["outdoor", false],
+  ]);
+
+  chips()[1].click();
+  await tick();
+  assert.deepEqual(saved[0], ["dance", "outdoor"]);
+
+  const input = root.querySelector(".player-tag-input");
+  input.value = "night, slow";
+  root.querySelector(".player-tag-form").dispatchEvent(new root.ownerDocument.defaultView.Event("submit", { cancelable: true }));
+  await tick();
+  assert.deepEqual(saved[1], ["dance", "outdoor", "night", "slow"]);
+  assert.equal(input.value, "", "input clears after successful tag save");
+});
+
+test("tag bar stays disabled while getTags is pending or failed so early edits cannot wipe existing tags", async () => {
+  const pendingTags = deferred();
+  const saved = [];
+  const { root, window } = setup({
+    index: 0,
+    handlers: {
+      getTags: () => pendingTags.promise,
+      setTags: async (_item, tags) => {
+        saved.push(tags);
+        return { tags, known: tags };
+      },
+    },
+  });
+
+  const input = root.querySelector(".player-tag-input");
+  const submit = root.querySelector(".player-tag-form button[type='submit']");
+  assert.equal(input.disabled, true, "tag input disabled while getTags is in flight");
+  assert.equal(submit.disabled, true, "tag submit disabled while getTags is in flight");
+
+  input.value = "fresh";
+  root.querySelector(".player-tag-form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+  await tick();
+  assert.deepEqual(saved, [], "submitting before getTags settles does not overwrite existing tags");
+
+  pendingTags.resolve({ tags: ["existing"], known: ["existing"] });
+  await tick();
+  assert.equal(input.disabled, false, "tag input enabled after getTags succeeds");
+
+  input.value = "fresh";
+  root.querySelector(".player-tag-form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+  await tick();
+  assert.deepEqual(saved, [["existing", "fresh"]], "existing tags preserved when saving after load");
+});
+
+test("ended during a busy favorite save advances once the save finishes, without double-advancing on remove", async () => {
+  const favGate = deferred();
+  const removeGate = deferred();
+  const { window, video, button, header } = setup({
+    index: 0,
+    handlers: {
+      toggleFavorite: () => favGate.promise,
+      remove: () => removeGate.promise,
+    },
+  });
+
+  button("favorite").click();
+  video.dispatchEvent(new window.Event("ended"));
+  assert.ok(header().includes("1 of 3"), "waits while favorite save is in flight");
+
+  favGate.resolve(false);
+  await tick();
+  assert.ok(header().includes("2 of 3"), "advances to video 2 once favorite save finishes");
+
+  // If the video ends while Remove is in flight, removing it moves to the next video once (no extra step).
+  button("remove").click();
+  video.dispatchEvent(new window.Event("ended"));
+  removeGate.resolve(true);
+  await tick();
+  assert.ok(header().includes("2 of 2"), "shows the replacement item without skipping past it");
+});
+
+test("an in-flight tag save from a closed session does not clear a newly opened session's tag draft", async () => {
+  const saveGate = deferred();
+  let call = 0;
+  const page = setup({
+    index: 0,
+    handlers: {
+      getTags: async () => ({ tags: ["dance"], known: ["dance"] }),
+      setTags: () => {
+        call += 1;
+        return call === 1 ? saveGate.promise : Promise.resolve({ tags: ["dance"], known: ["dance"] });
+      },
+    },
+  });
+  await tick();
+
+  const input = page.root.querySelector(".player-tag-input");
+  input.value = "first";
+  page.root.querySelector(".player-tag-form").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+
+  page.button("close").click();
+  page.player.open(page.list, 1, {
+    toggleFavorite: async () => true,
+    remove: async () => true,
+    external: () => {},
+    getTags: async () => ({ tags: ["outdoor"], known: ["outdoor"] }),
+    setTags: async (_item, tags) => ({ tags, known: tags }),
+  });
+  await tick();
+
+  input.value = "second-draft";
+  saveGate.resolve({ tags: ["dance", "first"], known: ["dance", "first"] });
+  await tick();
+  assert.equal(input.value, "second-draft", "old session save did not clear the new session's draft");
+});

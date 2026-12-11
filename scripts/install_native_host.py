@@ -21,6 +21,7 @@ HOST_MODULES = ("curation.py", "library_check.py", "vtag.py")
 VTAG_COMMAND = Path.home() / ".local" / "bin" / "vtag"
 DEFAULT_CONFIG = {
     "browser": "chrome",
+    "keyring": "",
     "profile": "",
     "download_dir": "~/Downloads",
     "yt_dlp_path": "yt-dlp",
@@ -117,6 +118,7 @@ def write_private_json(path: Path, payload: dict) -> None:
 def install_host_script(source_path: Path) -> None:
     ensure_install_dir()
     shutil.copy2(source_path, HOST_SCRIPT_PATH)
+    HOST_SCRIPT_PATH.chmod(HOST_SCRIPT_PATH.stat().st_mode | stat.S_IXUSR)
     for module in HOST_MODULES:
         # The host imports these, so they must sit next to it.
         shutil.copy2(source_path.with_name(module), INSTALL_DIR / module)
@@ -134,8 +136,6 @@ def link_vtag_command(target: Path) -> None:
     if VTAG_COMMAND.is_symlink():
         VTAG_COMMAND.unlink()
     VTAG_COMMAND.symlink_to(target)
-    current_mode = HOST_SCRIPT_PATH.stat().st_mode
-    HOST_SCRIPT_PATH.chmod(current_mode | stat.S_IXUSR)
 
 
 def main() -> int:

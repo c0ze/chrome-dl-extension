@@ -239,10 +239,6 @@ class FingerprintTests(unittest.TestCase):
         self.assertFalse(check.fingerprints_match([0, 0], [0, 0xFFFF]))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FavoriteLinksAreNotLibraryContentTests(LibraryCheckCase):
     def test_links_are_not_scanned_as_more_copies(self):
         (self.root / "group d/alice").mkdir(parents=True)
@@ -251,3 +247,47 @@ class FavoriteLinksAreNotLibraryContentTests(LibraryCheckCase):
         (self.root / "group d/0 ★ Favorites/a.mp4").symlink_to("../alice/a.mp4")
 
         self.assertEqual(check.library_videos(self.root), ["group d/alice/a.mp4"])
+
+    def test_library_file_allows_leading_underscore_filenames_but_not_skipped_dirs(self):
+        video = self.root / "group a/alice/_alice-1234567890001.mp4"
+        video.parent.mkdir(parents=True)
+        video.write_bytes(b"x")
+
+        self.assertEqual(check.library_file(self.root, "group a/alice/_alice-1234567890001.mp4"), video)
+        for bad in ("_trash/alice/a.mp4", "@eaDir/a.mp4", "group a/.hidden.mp4"):
+            with self.assertRaises(ValueError):
+                check.library_file(self.root, bad)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg and ffprobe are not installed")
+    def test_similar_group_regenerates_previously_pruned_thumbnail(self):
+        make_video(self.root / "g/alice/big.mp4", size="640x480")
+        self.scan()
+        big_thumb = check.thumbs_dir(self.state) / f"{check.thumbnail_key('g/alice/big.mp4')}.jpg"
+        self.assertFalse(big_thumb.exists())
+
+        make_video(self.root / "g/alice/small.mp4", size="160x120")
+        report = self.scan()
+
+        self.assertEqual(len(report["groups"]), 1)
+        self.assertTrue(big_thumb.is_file())
+
+    def test_main_accepts_inherited_lock_fd(self):
+        import fcntl
+        import os
+
+        fd = check.open_lock_fd(self.state)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertTrue(check.scan_is_running(self.state))
+
+        rc = check.main(["library_check.py", "--scan", str(self.root), str(self.state), "--lock-fd", str(fd)])
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(check.scan_is_running(self.state))
+        self.assertEqual(check.scan_status(self.state)["state"], "done")
+        # Confirm fd was closed by run_scan_process.
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+
+if __name__ == "__main__":
+    unittest.main()

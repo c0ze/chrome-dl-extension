@@ -2,11 +2,30 @@
 // downloads are grouped for display. Kept free of DOM and chrome APIs so they
 // can be tested directly.
 
-const TWITTER_HOSTS = new Set(["x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]);
+import { RESERVED_PROFILE_USERNAMES, TWITTER_HOSTS as TWITTER_HOST_LIST } from "./providers.js";
+
+const TWITTER_HOSTS = new Set(TWITTER_HOST_LIST);
+const TWITTER_HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
 export const NO_HANDLE = "";
 // Shown for a favorite that lives outside the library folder: the host has no
 // path it may act on there, so the downloader only plays it.
 export const OUTSIDE_LIBRARY_NOTE = "Manage this video in its own folder.";
+
+export function isTwitterUrl(rawUrl) {
+  try {
+    return TWITTER_HOSTS.has(new URL(rawUrl).hostname.toLowerCase());
+  } catch (_error) {
+    return false;
+  }
+}
+
+export function twitterProfileUrl(handle) {
+  const clean = String(handle || "").trim().replace(/^@/, "");
+  if (!TWITTER_HANDLE_RE.test(clean) || RESERVED_PROFILE_USERNAMES.includes(clean.toLowerCase())) {
+    return null;
+  }
+  return `https://x.com/${clean}`;
+}
 
 export function jobHandle(job) {
   if (typeof job?.handle === "string" && job.handle) {
@@ -76,16 +95,49 @@ export function groupSummary(group) {
   return parts.join(", ");
 }
 
+/** Filters dashboard jobs by status bucket and search text (handle, file, URL, folder). */
+export function filterJobs(jobs, query = "", statusFilter = "") {
+  const wanted = String(query || "").trim().toLowerCase().replace(/^@/, "");
+  const status = String(statusFilter || "").trim().toLowerCase();
+  return jobs.filter((job) => {
+    if (status && status !== "all") {
+      if (status === "active") {
+        if (job.status !== "running" && job.status !== "queued") return false;
+      } else if (job.status !== status) {
+        return false;
+      }
+    }
+    if (!wanted) return true;
+    return [jobHandle(job), job.filename, job.url, job.download_dir].some((field) =>
+      String(field || "").toLowerCase().includes(wanted)
+    );
+  });
+}
+
+/** Toolbar icon badge text and color for current queue/failure totals. */
+export function badgeState({ active = 0, queued = 0, failed = 0 } = {}) {
+  const pending = (Number(active) || 0) + (Number(queued) || 0);
+  if (pending > 0) {
+    return { text: pending > 99 ? "99+" : String(pending), color: "#c86e33" };
+  }
+  const failedCount = Number(failed) || 0;
+  if (failedCount > 0) {
+    return { text: failedCount > 99 ? "99+" : String(failedCount), color: "#9f2f1e" };
+  }
+  return { text: "", color: "#c86e33" };
+}
+
 /**
  * What the inline player steps through for a handle group: its finished
  * downloads that have a file, in display order. The title is the handle, empty
  * for downloads that have none (the player adds the "@" itself).
  */
 export function playableJobs(group) {
+  const profileUrl = group.handle ? twitterProfileUrl(group.handle) : null;
   return group.jobs
     .map((job) => ({ job, path: cleanFilename(job.filename) }))
     .filter(({ job, path }) => job.status === "complete" && path)
-    .map(({ job, path }) => ({ path, title: group.handle, favorite: Boolean(job.favorite), job }));
+    .map(({ job, path }) => ({ path, title: group.handle, profileUrl, favorite: Boolean(job.favorite), job }));
 }
 
 // A job's filename as the host reads it: surrounding whitespace and quotes gone.
@@ -101,7 +153,14 @@ function cleanFilename(filename) {
 export function playableFavorites(favorites) {
   return favorites
     .filter((item) => item.exists)
-    .map((item) => ({ path: item.path, title: item.handle, favorite: true, managed: Boolean(item.relative), item }));
+    .map((item) => ({
+      path: item.path,
+      title: item.handle,
+      profileUrl: item.relative && item.profile_url && isTwitterUrl(item.profile_url) ? item.profile_url : null,
+      favorite: true,
+      managed: Boolean(item.relative),
+      item,
+    }));
 }
 
 /**

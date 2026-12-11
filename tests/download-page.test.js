@@ -557,3 +557,84 @@ test("an X partial scan says Scan Again adds older posts", async () => {
   page.deliver(done({ urls: [link(1001)], partial: true, partialTabs: ["media"] }));
   assert.match(page.message().textContent, /Scan Again to add older posts to them/);
 });
+
+test("Scan Again after a failed initial scan requests a full rescan, not a continuation", async () => {
+  const { world, page } = await scanned();
+  page.deliver({ status: "error", provider: "twitter", username: "alice", error: "Could not scan." });
+
+  page.rescan().click();
+  await settle();
+
+  const rescanMsg = world.log.filter((msg) => msg.type === "rescan-profile").at(-1);
+  assert.equal(rescanMsg.full, true);
+});
+
+test("Choose Folder stays disabled while its native dialog is open even as scan progress arrives", async () => {
+  const world = makeWorld();
+  let releaseBrowse;
+  const page = await boot(world, SCANNED);
+  const browseButton = page.$("#browse-button");
+  const origSend = globalThis.chrome.runtime.sendNativeMessage;
+  globalThis.chrome.runtime.sendNativeMessage = (name, payload, callback) => {
+    if (payload.type === "choose_download_dir") {
+      new Promise((resolve) => (releaseBrowse = resolve)).then(() =>
+        callback({ ok: true, path: "/home/u/picked" })
+      );
+      return;
+    }
+    origSend(name, payload, callback);
+  };
+
+  browseButton.click();
+  assert.equal(browseButton.disabled, true);
+  page.deliver({ status: "scanning", provider: "twitter", username: "alice", found: 3, updatedAt: Date.now() });
+  assert.equal(browseButton.disabled, true, "scan progress must not re-enable Choose Folder");
+
+  releaseBrowse();
+  await settle();
+  assert.equal(browseButton.disabled, false);
+  assert.equal(page.$("#download-dir").value, "/home/u/picked");
+});
+
+test("download group headers link X handles to their profile without toggling the group", async () => {
+  const world = makeWorld();
+  const page = await boot(world);
+  const group = page.$$("#download-list > .download-group").find(
+    (details) => details.querySelector(".group-handle").textContent === "@alice"
+  );
+  const handle = group.querySelector(".group-handle");
+  assert.equal(handle.tagName, "A");
+  assert.equal(handle.href, "https://x.com/alice");
+  assert.equal(handle.target, "_blank");
+});
+
+test("Retry Failed button appears when jobs failed and triggers retry_failed_jobs", async () => {
+  const world = makeWorld();
+  world.jobs = [job("1", "alice", { status: "failed" }), job("2", "bob", { status: "complete" })];
+  const page = await boot(world);
+
+  const retryButton = page.$("#retry-failed-button");
+  assert.equal(retryButton.classList.contains("hidden"), false);
+  retryButton.click();
+  await settle();
+  assert.equal(page.sent("retry_failed_jobs").length, 1);
+});
+
+test("dashboard search and status filter narrow the displayed download groups", async () => {
+  const world = makeWorld();
+  world.jobs = [job("1", "alice", { status: "failed" }), job("2", "bob", { status: "complete" })];
+  const page = await boot(world);
+
+  const filter = page.$("#download-status-filter");
+  filter.value = "failed";
+  filter.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+  assert.deepEqual(
+    page.$$("#download-list > .download-group .group-handle").map((el) => el.textContent),
+    ["@alice"]
+  );
+
+  const search = page.$("#download-search");
+  search.value = "nobody";
+  search.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+  assert.match(page.$("#download-list").textContent, /No downloads match the filter\./);
+});

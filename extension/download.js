@@ -2,6 +2,7 @@ import { batchTargetForUrl } from "./providers.js";
 import {
   autoStartReady,
   downloadPlan,
+  filterJobs,
   formatChecked,
   groupDirectory,
   groupJobsByHandle,
@@ -9,6 +10,7 @@ import {
   pendingLabel,
   playableJobs,
   shortPath,
+  twitterProfileUrl,
   videoRemoved,
 } from "./grouping.js";
 import { initHandles } from "./handles.js";
@@ -51,10 +53,14 @@ const elements = {
   dashboardLabel: document.getElementById("dashboard-label"),
   downloadControls: document.getElementById("download-controls"),
   downloadForm: document.getElementById("download-form"),
+  downloadSearch: document.getElementById("download-search"),
+  downloadStatusFilter: document.getElementById("download-status-filter"),
+  downloadTools: document.getElementById("download-tools"),
   favoriteChips: document.getElementById("favorite-chips"),
   libraryView: document.getElementById("library-view"),
   player: document.getElementById("player"),
   removedButton: document.getElementById("removed-button"),
+  retryFailedButton: document.getElementById("retry-failed-button"),
   groupButtons: document.getElementById("group-buttons"),
   handleGroups: document.getElementById("handle-groups"),
   handleList: document.getElementById("handle-list"),
@@ -66,6 +72,7 @@ const elements = {
   recentList: document.getElementById("recent-list"),
   refreshButton: document.getElementById("refresh-button"),
   rescanButton: document.getElementById("rescan-button"),
+  stopCheckButton: document.getElementById("stop-check-button"),
   targetUrl: document.getElementById("target-url"),
   viewList: document.getElementById("view-list"),
   viewTiles: document.getElementById("view-tiles"),
@@ -111,6 +118,7 @@ const state = {
 };
 
 let downloadBusy = false;
+let browseBusy = false;
 let pollTimer = null;
 let pollInFlight = false;
 let pollPending = false;
@@ -121,7 +129,7 @@ let scanWatchdogTimer = null;
 // fetched pictures last as long as the tab.
 let downloadsView = "list";
 let lastJobs = [];
-let lastTotals = { active: 0, queued: 0, total: 0 };
+let lastTotals = { active: 0, queued: 0, failed: 0, total: 0 };
 let lastRenderKey = "";
 let thumbnailsInFlight = false;
 const collapsedGroups = new Set();
@@ -303,7 +311,7 @@ function applyBusyState() {
   const blocked = downloadBusy || isScanning() || !state.targetUrl;
   elements.downloadButton.disabled = blocked;
   elements.defaultButton.disabled = blocked;
-  elements.browseButton.disabled = downloadBusy;
+  elements.browseButton.disabled = downloadBusy || browseBusy;
   elements.downloadDir.disabled = downloadBusy;
   elements.rescanButton.disabled = blocked;
   for (const container of [elements.recentList, elements.groupButtons]) {
@@ -565,6 +573,7 @@ async function requestRescan() {
       tabId: state.rescanTabId,
       username: batchTargetForUrl(state.targetUrl)?.key,
       url: state.targetUrl,
+      full: !state.priorUrls.length,
     });
 
     if (!response?.ok) {
@@ -652,6 +661,27 @@ async function clearDashboardJobs() {
   }
 }
 
+async function retryFailedDashboardJobs() {
+  try {
+    const response = await callHost({ type: "retry_failed_jobs" });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Could not retry failed downloads.");
+    }
+    const retried = response.retried || 0;
+    const remaining = response.remaining_failed || 0;
+    const extra = remaining ? ` (${remaining} left because the queue limit was reached)` : "";
+    showMessage(
+      retried ? "success" : "info",
+      retried
+        ? `Retried ${retried} failed ${retried === 1 ? "download" : "downloads"}${extra}.`
+        : "There are no failed downloads to retry."
+    );
+    void pollDownloads();
+  } catch (error) {
+    showMessage("error", error.message || "Could not retry failed downloads.");
+  }
+}
+
 async function playDashboardJob(jobId) {
   try {
     const response = await callHost({ type: "play_download", job_id: jobId });
@@ -728,6 +758,22 @@ function getPlayer() {
  * the page's message; the list has already refreshed behind it by the time it
  * closes.
  */
+async function jobTags(job) {
+  const response = await callHost({ type: "get_video_tags", job_id: job.id });
+  if (!response?.ok) {
+    throw new Error(response?.error || "Could not load tags.");
+  }
+  return response;
+}
+
+async function saveJobTags(job, tags) {
+  const response = await callHost({ type: "set_video_tags", job_id: job.id, tags });
+  if (!response?.ok) {
+    throw new Error(response?.error || "Could not save tags.");
+  }
+  return response;
+}
+
 function playJob(job, group) {
   const queue = playableJobs(group);
   const index = queue.findIndex((entry) => entry.job === job);
@@ -737,6 +783,8 @@ function playJob(job, group) {
 
   getPlayer().open(queue, index, {
     toggleFavorite: (entry) => favoriteDashboardJob(entry.job, !entry.favorite),
+    getTags: (entry) => jobTags(entry.job),
+    setTags: (entry, tags) => saveJobTags(entry.job, tags),
     remove: (entry) => removeDashboardJob(entry.job, true),
     external: (entry) => {
       void playDashboardJob(entry.job.id);
@@ -1048,9 +1096,17 @@ function makeDownloadGroup(group) {
   });
 
   const summary = document.createElement("summary");
-  const handle = document.createElement("span");
-  handle.className = "group-handle";
+  const profileUrl = group.handle ? twitterProfileUrl(group.handle) : null;
+  const handle = document.createElement(profileUrl ? "a" : "span");
+  handle.className = profileUrl ? "group-handle handle-link" : "group-handle";
   handle.textContent = group.handle ? `@${group.handle}` : "Other downloads";
+  if (profileUrl) {
+    handle.href = profileUrl;
+    handle.target = "_blank";
+    handle.rel = "noreferrer";
+    handle.title = `Open @${group.handle} on X`;
+    handle.addEventListener("click", (event) => event.stopPropagation());
+  }
   const counts = document.createElement("span");
   counts.className = "group-summary";
   counts.textContent = groupSummary(group);
@@ -1073,10 +1129,10 @@ function renderDownloads(jobs, totals) {
   lastJobs = jobs;
   lastTotals = totals;
 
-  // The dashboard is polled every few seconds; rebuilding it when nothing
-  // changed would reset scrolling inside it and reload every picture. What the
-  // headers show about the handle list is part of what has to be unchanged.
-  const groups = groupJobsByHandle(jobs);
+  const query = elements.downloadSearch?.value || "";
+  const statusFilter = elements.downloadStatusFilter?.value || "";
+  const filteredJobs = filterJobs(jobs, query, statusFilter);
+  const groups = groupJobsByHandle(filteredJobs);
   const checkKeys = groups.map((group) => {
     const checkState = checkStateFor(group);
     return (
@@ -1092,11 +1148,22 @@ function renderDownloads(jobs, totals) {
       ]
     );
   });
-  const renderKey = JSON.stringify([jobs, totals, downloadsView, thumbnails.size, state.playerName, checkKeys]);
+  const renderKey = JSON.stringify([
+    jobs,
+    totals,
+    downloadsView,
+    thumbnails.size,
+    state.playerName,
+    query,
+    statusFilter,
+    checkKeys,
+  ]);
   if (renderKey === lastRenderKey) {
     return;
   }
   lastRenderKey = renderKey;
+
+  elements.retryFailedButton?.classList.toggle("hidden", !(totals.failed > 0));
 
   elements.downloadList.textContent = "";
   const totalJobs = Math.max(totals.total, jobs.length);
@@ -1110,6 +1177,14 @@ function renderDownloads(jobs, totals) {
     const emptyState = document.createElement("div");
     emptyState.className = "empty-state";
     emptyState.textContent = "No downloads have been started yet.";
+    elements.downloadList.append(emptyState);
+    return;
+  }
+
+  if (!filteredJobs.length) {
+    const emptyState = document.createElement("div");
+    emptyState.className = "empty-state";
+    emptyState.textContent = "No downloads match the filter.";
     elements.downloadList.append(emptyState);
     return;
   }
@@ -1135,7 +1210,9 @@ function setDownloadsView(view) {
   } catch (_error) {
     // The choice simply does not survive a reload.
   }
-  renderDownloads(lastJobs, lastTotals);
+  if (lastRenderKey) {
+    renderDownloads(lastJobs, lastTotals);
+  }
   void loadThumbnails();
 }
 
@@ -1173,7 +1250,9 @@ async function loadThumbnails() {
     thumbnailsInFlight = false;
   }
 
-  renderDownloads(lastJobs, lastTotals);
+  if (lastRenderKey) {
+    renderDownloads(lastJobs, lastTotals);
+  }
   void loadThumbnails();
 }
 
@@ -1188,11 +1267,20 @@ async function refreshDownloads() {
     const totals = {
       active: pickCount(response, ["active_count"]) ?? 0,
       queued: pickCount(response, ["queued_count"]) ?? 0,
+      failed: pickCount(response, ["failed_count"]) ?? jobs.filter((job) => job.status === "failed").length,
       total: pickCount(response, TOTAL_JOB_COUNT_KEYS) ?? jobs.length,
     };
 
     renderDownloads(jobs, totals);
     void loadThumbnails();
+    void Promise.resolve(
+      chrome.runtime?.sendMessage?.({
+        type: "update-badge",
+        active: totals.active,
+        queued: totals.queued,
+        failed: totals.failed,
+      })
+    ).catch(() => {});
     return totals;
   } catch (error) {
     elements.dashboardSummary.textContent = "Download status unavailable";
@@ -1448,7 +1536,9 @@ async function initialize() {
     // and the config load independently), so rename what exists.
     state.playerName = playerLabel(config.player);
     inlinePlayer?.setPlayerName(state.playerName);
-    renderDownloads(lastJobs, lastTotals);
+    if (lastRenderKey) {
+      renderDownloads(lastJobs, lastTotals);
+    }
   } catch (error) {
     showMessage(
       "error",
@@ -1507,9 +1597,13 @@ elements.defaultButton.addEventListener("click", () => {
 });
 
 elements.browseButton.addEventListener("click", async () => {
+  if (browseBusy || downloadBusy) {
+    return;
+  }
   hideMessage();
   state.folderEdited = true;
-  elements.browseButton.disabled = true;
+  browseBusy = true;
+  applyBusyState();
 
   try {
     const response = await callHost({
@@ -1530,7 +1624,8 @@ elements.browseButton.addEventListener("click", async () => {
       `Could not choose a folder. ${error.message || "Please check the native host setup."}`
     );
   } finally {
-    elements.browseButton.disabled = false;
+    browseBusy = false;
+    applyBusyState();
   }
 });
 
@@ -1544,6 +1639,22 @@ elements.refreshButton.addEventListener("click", () => {
 
 elements.clearButton.addEventListener("click", () => {
   void clearDashboardJobs();
+});
+
+elements.retryFailedButton?.addEventListener("click", () => {
+  void retryFailedDashboardJobs();
+});
+
+elements.downloadSearch?.addEventListener("input", () => {
+  if (lastRenderKey) {
+    renderDownloads(lastJobs, lastTotals);
+  }
+});
+
+elements.downloadStatusFilter?.addEventListener("change", () => {
+  if (lastRenderKey) {
+    renderDownloads(lastJobs, lastTotals);
+  }
 });
 
 elements.viewTiles.addEventListener("click", () => setDownloadsView("tiles"));

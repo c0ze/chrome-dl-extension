@@ -1,13 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  badgeState,
   favoriteChips,
+  filterJobs,
   formatChecked,
   groupJobsByHandle,
   groupSummary,
   jobHandle,
   playableFavorites,
   playableJobs,
+  twitterProfileUrl,
   videoRemoved,
 } from "../extension/grouping.js";
 
@@ -368,6 +371,35 @@ test("the favorites chips list the groups that have favorites, in name order", (
     { group: "Group a", count: 12 },
     { group: "group b", count: 4 },
   ]);
+});
+
+test("twitterProfileUrl builds profile links only for valid non-reserved X handles", () => {
+  assert.equal(twitterProfileUrl("alice"), "https://x.com/alice");
+  assert.equal(twitterProfileUrl("@Bob_2"), "https://x.com/Bob_2");
+  assert.equal(twitterProfileUrl("home"), null);
+  assert.equal(twitterProfileUrl("not a handle"), null);
+  assert.equal(twitterProfileUrl(""), null);
+});
+
+test("filterJobs filters by status bucket and handle/file/url text", () => {
+  const jobs = [
+    job("alice", "running", { id: "1", filename: "/srv/archive/group a/alice/a.mp4" }),
+    job("alice", "failed", { id: "2" }),
+    job("bob", "queued", { id: "3" }),
+    job("carol", "complete", { id: "4", filename: "/srv/archive/group b/carol/clip.mp4" }),
+  ];
+
+  assert.deepEqual(filterJobs(jobs, "", "active").map((j) => j.id), ["1", "3"]);
+  assert.deepEqual(filterJobs(jobs, "", "failed").map((j) => j.id), ["2"]);
+  assert.deepEqual(filterJobs(jobs, "@alice", "").map((j) => j.id), ["1", "2"]);
+  assert.deepEqual(filterJobs(jobs, "clip.mp4", "complete").map((j) => j.id), ["4"]);
+});
+
+test("badgeState shows active+queued count, falls back to failed count, and caps at 99+", () => {
+  assert.deepEqual(badgeState({ active: 1, queued: 4, failed: 2 }), { text: "5", color: "#c86e33" });
+  assert.deepEqual(badgeState({ active: 1, queued: 120, failed: 0 }), { text: "99+", color: "#c86e33" });
+  assert.deepEqual(badgeState({ active: 0, queued: 0, failed: 3 }), { text: "3", color: "#9f2f1e" });
+  assert.deepEqual(badgeState({ active: 0, queued: 0, failed: 0 }), { text: "", color: "#c86e33" });
 });
 
 test("no favorites means no chips", () => {
