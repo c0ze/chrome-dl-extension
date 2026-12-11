@@ -1477,6 +1477,28 @@ class HandleListTests(HandleStateCase):
         response = host.record_handle_scan("Someone", [self.post(1), self.post(2)])
         self.assertEqual(response["handle"]["pending_count"], 0)
 
+    def test_a_video_the_full_queue_turned_away_stays_new(self) -> None:
+        # One place left in the queue, two new videos: the second must not be
+        # marked as seen, or no later check would ever offer it again.
+        self.write_jobs([])
+        host.remember_handle("Someone", [self.post(1)], base_dir=str(self.root))
+        host.record_handle_scan("Someone", [self.post(2), self.post(3)])
+        with (
+            unittest.mock.patch.object(host, "MAX_QUEUED_JOBS", 1),
+            unittest.mock.patch.object(host, "launch_next_queued_job", return_value={"started": True}),
+        ):
+            response = host.download_handle_pending("Someone")
+
+        self.assertEqual(response["queued_count"], 1)
+        self.assertEqual(response["limit_skipped_count"], 1)
+        self.assertEqual(self.only_handle()["pending_count"], 1, "the one that did not fit is still new")
+        queued = [job["url"] for job in host.read_jobs_shared()["jobs"]]
+        self.assertEqual(len(queued), 1)
+        with unittest.mock.patch.object(host, "launch_next_queued_job", return_value={"started": True}):
+            again = host.download_handle_pending("Someone")
+        self.assertEqual(again["queued_count"], 1, "and it is queued by the next Download")
+        self.assertNotIn(queued[0], [job["url"] for job in host.read_jobs_shared()["jobs"]][:1])
+
     def test_a_single_post_download_adds_its_handle(self) -> None:
         self.write_jobs([])
         with unittest.mock.patch.object(host, "launch_next_queued_job", return_value={"started": True}):
@@ -2387,6 +2409,52 @@ class RemoveLibraryFilesTests(LibraryCase):
         self.assertFalse((self.library / "group d/alice/copy.mp4").exists())
         self.assertEqual(host.curation.read_removed(self.root)[0]["reason"], "duplicate")
 
+    def stale_duplicates(self, kind: str = "identical") -> tuple[Path, Path]:
+        """A report listing two copies, of which the kept one is gone from disk since."""
+        kept = self.video("group d/alice/clip.mp4")
+        extra = self.video("group d/alice/clip copy.mp4")
+        check = host.library_check
+        files = [{"path": f"group d/alice/{path.name}", "size": 1, "thumb": "0" * 16} for path in (kept, extra)]
+        check.write_json(
+            check.index_path(host.STATE_DIR),
+            {
+                "version": check.INDEX_VERSION,
+                "files": {file["path"]: {} for file in files},
+                "report": {**check.empty_report(), "groups": [{"kind": kind, "files": files}], "scanned": 2},
+            },
+        )
+        # Removed while a scan held the lock, so the report never heard of it.
+        kept.unlink()
+        return kept, extra
+
+    def test_remove_all_extra_copies_never_takes_the_last_copy_left(self) -> None:
+        _kept, extra = self.stale_duplicates()
+        with unittest.mock.patch.object(host.curation, "video_length", return_value=None):
+            response = host.handle_message({"type": "remove_library_files", "all_identical": True, "reason": "duplicate"})
+
+        self.assertTrue(extra.is_file(), "the copy the report calls extra is the only one left")
+        self.assertEqual(response["removed"], 0)
+        self.assertEqual(host.library_check.load_index(host.STATE_DIR)["report"]["groups"], [], "one file is no set")
+
+    def test_a_group_s_extra_copies_are_not_removed_once_its_kept_copy_is_gone(self) -> None:
+        for kind in ("identical", "similar"):
+            _kept, extra = self.stale_duplicates(kind)
+            with unittest.mock.patch.object(host.curation, "video_length", return_value=None):
+                host.handle_message(
+                    {"type": "remove_library_files", "paths": ["group d/alice/clip copy.mp4"], "reason": "duplicate"}
+                )
+            self.assertTrue(extra.is_file(), kind)
+
+    def test_extra_copies_are_removed_while_the_kept_copy_is_there(self) -> None:
+        kept, extra = self.stale_duplicates()
+        kept.write_bytes(b"x")
+        with unittest.mock.patch.object(host.curation, "video_length", return_value=None):
+            response = host.handle_message({"type": "remove_library_files", "all_identical": True, "reason": "duplicate"})
+
+        self.assertEqual(response["removed"], 1)
+        self.assertTrue(kept.is_file())
+        self.assertFalse(extra.exists())
+
     def test_a_video_removed_from_favorites_stays_refused_under_another_link(self) -> None:
         # The record has no post link, only the id in the file name.
         self.video("group d/alice/alice-1234567890001.mp4")
@@ -2864,6 +2932,29 @@ class ReviewRegressionTests(LibraryCase):
         self.assertEqual(jobs_by_id["3" * 32]["status"], "cancelled")
         self.assertEqual(snapshot["failed_count"], 0)
 
+    def test_retry_failed_leaves_a_video_the_user_removed(self) -> None:
+        # A duplicate download asked for on purpose skips the archive, so only
+        # the Removed list stands between its retry and the removed video.
+        url = "https://x.com/alice/status/1234567890001"
+        self.write_jobs(
+            [
+                {"id": "1" * 32, "url": url, "status": "failed", "force": True, "error": "boom"},
+                {"id": "2" * 32, "url": "https://x.com/alice/status/1234567890002", "status": "failed", "error": "boom"},
+            ]
+        )
+        host.curation.write_removed(
+            self.root,
+            [{"id": "9" * 32, "handle": "alice", "name": "alice-1234567890001.mp4", "url": url, "video_id": "1234567890001", "reason": "removed"}],
+        )
+
+        with unittest.mock.patch.object(host, "launch_next_queued_job", return_value={"started": True}):
+            response = host.handle_message({"type": "retry_failed_jobs"})
+            jobs_by_id = {job["id"]: job for job in host.get_jobs()["jobs"]}
+
+        self.assertEqual(response, {"ok": True, "retried": 1, "remaining_failed": 0, "removed_count": 1})
+        self.assertEqual(jobs_by_id["1" * 32]["status"], "failed", "a removed video stays removed")
+        self.assertEqual(jobs_by_id["2" * 32]["status"], "queued")
+
     def test_video_tags_get_and_set_preserves_favorite_and_writes_playlist(self) -> None:
         clip = self.video("group a/alice/alice-1234567890001.mp4")
         self.write_jobs(
@@ -2932,6 +3023,32 @@ class ReviewRegressionTests(LibraryCase):
         other_favs = host.handle_message({"type": "get_favorites", "group": "other"})
         other_by_name = {item["name"]: item for item in other_favs["items"]}
         self.assertIsNone(other_by_name["loose.mp4"]["profile_url"])
+
+    def test_get_favorites_resolves_each_handle_folder_once_however_many_favorites(self) -> None:
+        # On a network library every resolve is a round trip: one per handle
+        # folder per favorite made a group's favorites take seconds to open.
+        clips = [self.video(f"group a/carol/carol-123456789000{n}.mp4") for n in range(4)]
+        for name in ("alice", "bob", "carol"):
+            host.handle_message({"type": "add_handle", "handle": name, "group": "group a"})
+        with host.curation.open_favorites(self.library) as db:
+            for clip in clips:
+                host.curation.set_favorite(db, clip, True)
+
+        handle_folders = {str(self.library / "group a" / name) for name in ("alice", "bob", "carol")}
+        resolved: list[str] = []
+        real_resolve = Path.resolve
+
+        def counting_resolve(path: Path, *args: object, **kwargs: object) -> Path:
+            if str(path) in handle_folders:
+                resolved.append(str(path))
+            return real_resolve(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "resolve", counting_resolve):
+            favs = host.handle_message({"type": "get_favorites", "group": "group a"})
+
+        self.assertEqual(len(favs["items"]), 4)
+        self.assertTrue(all(item["profile_url"] == "https://x.com/carol" for item in favs["items"]))
+        self.assertEqual(sorted(resolved), sorted(handle_folders), "once each, not once per favorite")
 
     def test_multi_video_post_splits_into_one_completed_job_per_file(self) -> None:
         clip1 = self.video("group a/alice/alice-1234567890001.mp4")

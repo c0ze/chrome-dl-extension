@@ -1846,13 +1846,24 @@ def clear_download_jobs() -> dict[str, Any]:
 
 
 def retry_failed_jobs() -> dict[str, Any]:
-    """Re-queue every failed download up to the queue cap and kick the worker."""
+    """Re-queue every failed download up to the queue cap and kick the worker.
+
+    A removed video stays removed, as for a new download: its failed job is
+    left as it is. (A duplicate asked for on purpose skips the archive, so
+    nothing else would stop its retry.)
+    """
     now = timestamp()
+    removed_keys = removed_post_keys()
+
+    def was_removed(job: dict[str, Any]) -> bool:
+        return normalized_url_key(job.get("url")) in removed_keys
 
     def mutator(state: dict[str, Any]) -> dict[str, Any]:
         failed = [job for job in state["jobs"] if job.get("status") == "failed"]
+        removed_count = sum(1 for job in failed if was_removed(job))
+        failed = [job for job in failed if not was_removed(job)]
         if not failed:
-            return {"ok": True, "retried": 0, "remaining_failed": 0}
+            return {"ok": True, "retried": 0, "remaining_failed": 0, **({"removed_count": removed_count} if removed_count else {})}
         capacity = queue_capacity(state)
         if not capacity:
             return queue_full_response()
@@ -1881,7 +1892,12 @@ def retry_failed_jobs() -> dict[str, Any]:
                     "finished_at": None,
                 }
             )
-        return {"ok": True, "retried": len(to_retry), "remaining_failed": len(failed) - len(to_retry)}
+        return {
+            "ok": True,
+            "retried": len(to_retry),
+            "remaining_failed": len(failed) - len(to_retry),
+            **({"removed_count": removed_count} if removed_count else {}),
+        }
 
     response = mutate_jobs(mutator)
     if response.get("ok") and response.get("retried"):
@@ -2094,9 +2110,11 @@ def remove_library_files(paths: list[Any], reason: str) -> dict[str, Any]:
     if library_check.scan_is_running(STATE_DIR):
         return {"ok": False, "error": "A library scan is running. Remove files when it has finished."}
     root = library_root()
+    relatives = [str(path) for path in paths]
+    if reason == "duplicate":
+        relatives = library_check.spare_last_copies(root, STATE_DIR, relatives)
     targets = []
-    for path in paths:
-        relative = str(path)
+    for relative in relatives:
         thumb = library_check.thumbs_dir(STATE_DIR) / f"{library_check.thumbnail_key(relative)}.jpg"
         targets.append({"relative": relative, "thumb": str(thumb), "reason": reason})
     with curation.open_favorites(library_root()) as db:
@@ -2172,24 +2190,46 @@ def removed_thumbnails(ids: list[Any]) -> dict[str, Any]:
     return {"ok": True, "thumbs": thumbs}
 
 
-def known_x_profile_url(path: Path, handles_state: dict[str, Any]) -> str | None:
-    """X profile URL for a library video when its folder matches a known X handle."""
-    resolved = path.resolve()
-    parent_norm = os.path.normpath(str(path.parent))
+def x_handle_folders(handles_state: dict[str, Any]) -> list[tuple[str, Path | None, str]]:
+    """(folder as written, folder resolved, handle) for every folder of a known X handle.
+
+    Made once for a whole list of videos: on a network library each resolve is
+    a round trip, and there is one per handle folder.
+    """
+    folders: list[tuple[str, Path | None, str]] = []
     for entry in handles_state.get("handles", {}).values():
         username = valid_twitter_username(str(entry.get("handle") or ""))
         if not username:
             continue
         for folder in entry_folders(entry):
             folder_dir = Path(folder["base_dir"]) / folder["name"]
-            folder_norm = os.path.normpath(str(folder_dir))
-            if parent_norm == folder_norm or parent_norm.startswith(f"{folder_norm}{os.sep}"):
-                return f"https://x.com/{username}"
             try:
-                resolved.relative_to(folder_dir.resolve())
-                return f"https://x.com/{username}"
-            except (OSError, ValueError):
-                continue
+                resolved: Path | None = folder_dir.resolve()
+            except OSError:
+                resolved = None
+            folders.append((os.path.normpath(str(folder_dir)), resolved, username))
+    return folders
+
+
+def known_x_profile_url(
+    path: Path,
+    handles_state: dict[str, Any],
+    folders: list[tuple[str, Path | None, str]] | None = None,
+) -> str | None:
+    """X profile URL for a library video when its folder matches a known X handle.
+
+    `folders` is x_handle_folders(handles_state), passed in by a caller that
+    asks about many videos.
+    """
+    if folders is None:
+        folders = x_handle_folders(handles_state)
+    resolved = path.resolve()
+    parent_norm = os.path.normpath(str(path.parent))
+    for folder_norm, folder_resolved, username in folders:
+        if parent_norm == folder_norm or parent_norm.startswith(f"{folder_norm}{os.sep}"):
+            return f"https://x.com/{username}"
+        if folder_resolved is not None and resolved.is_relative_to(folder_resolved):
+            return f"https://x.com/{username}"
     entry = find_handle(handles_state, path.parent.name)
     username = valid_twitter_username(str(entry.get("handle") or "")) if entry else None
     return f"https://x.com/{username}" if username else None
@@ -2233,9 +2273,10 @@ def handle_curation_message(message_type: str, message: dict[str, Any]) -> dict[
             except Exception as error:  # noqa: BLE001
                 log_line(f"Could not read the handle list for favorites: {error}")
                 handles_state = default_handles_state()
+            folders = x_handle_folders(handles_state)
             for item in response["items"]:
                 item["profile_url"] = (
-                    known_x_profile_url(Path(item["path"]), handles_state) if item.get("relative") else None
+                    known_x_profile_url(Path(item["path"]), handles_state, folders) if item.get("relative") else None
                 )
         return response
 
@@ -2969,9 +3010,8 @@ def start_profile_download_jobs(
             skipped = len(duplicates)
 
         capacity = queue_capacity(state)
-        capped_count = max(0, len(queued_jobs) - capacity)
-        if capped_count:
-            queued_jobs = queued_jobs[:capacity]
+        capped_urls = [job["url"] for job in queued_jobs[capacity:]]
+        queued_jobs = queued_jobs[:capacity]
         if not queued_jobs:
             return queue_full_response()
 
@@ -2980,7 +3020,8 @@ def start_profile_download_jobs(
             "ok": True,
             "queued_jobs": queued_jobs,
             "skipped_count": skipped,
-            "capped_count": capped_count,
+            "capped_count": len(capped_urls),
+            "capped_urls": capped_urls,
         }
 
     # Create the folder before queueing, so a folder that cannot be created
@@ -2993,10 +3034,12 @@ def start_profile_download_jobs(
     queued_jobs = response["queued_jobs"]
     if target["provider"] == "twitter":
         # Every scanned post counts as seen, whether it was queued now or was
-        # already downloaded, so the next check only reports later posts.
+        # already downloaded, so the next check only reports later posts. One
+        # the full queue turned away was neither: it stays new.
+        capped = set(response.get("capped_urls") or [])
         remember_handle(
             owner,
-            video_urls,
+            [url for url in video_urls if url not in capped],
             base_dir=base_download_path,
             name=folder_name,
             replace_folder=True,

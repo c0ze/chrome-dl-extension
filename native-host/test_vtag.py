@@ -334,8 +334,17 @@ class FavoriteLinksTest(unittest.TestCase):
         for bad in ("", ".", ".."):
             with self.assertRaises(vtag.VtagError):
                 vtag.playlist_path(bad, "favorite")
-            with self.assertRaises(vtag.VtagError):
-                vtag.playlist_path("group a", bad)
+
+    def test_a_tag_of_dots_is_a_playlist_like_any_other(self):
+        # The tag is only part of a file name ("..m3u"), so it leads nowhere;
+        # refusing it made every publish fail for the whole library.
+        v = self.video("group d/alice/a.mp4")
+        vtag.set_tags(self.db, v, [".", "..", "favorite"])
+
+        vtag.publish(self.db)
+
+        playlists = Path(vtag.PLAYLIST_DIR) / vtag.collection(v)
+        self.assertEqual(sorted(p.name for p in playlists.iterdir()), ["...m3u", "..m3u", "favorite.m3u"])
 
     def test_lookup_of_deleted_untagged_file_returns_none_instead_of_crashing(self):
         self.assertEqual(vtag.tags_of(self.db, str(self.root / "group d/alice/gone.mp4")), [])

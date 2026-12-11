@@ -185,10 +185,12 @@ def groups(db, first=None):
 
 def playlist_path(coll, tag, out_dir=None):
     safe = lambda s: s.replace("/", "∕")
-    safe_coll, safe_tag = safe(coll), safe(tag)
-    if not safe_coll or safe_coll in {".", ".."} or not safe_tag or safe_tag in {".", ".."}:
-        raise VtagError("Invalid collection or tag name")
-    return Path(out_dir or PLAYLIST_DIR) / safe_coll / (safe_tag + ".m3u")
+    safe_coll = safe(coll)
+    # The collection is a folder name; the tag is only part of a file name
+    # ("<tag>.m3u"), so no tag leads out of that folder.
+    if not safe_coll or safe_coll in {".", ".."}:
+        raise VtagError("Invalid collection name")
+    return Path(out_dir or PLAYLIST_DIR) / safe_coll / (safe(tag) + ".m3u")
 
 
 def write_playlists(db, out_dir=None):

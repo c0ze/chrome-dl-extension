@@ -713,6 +713,31 @@ def report_page(state_dir: Path, kind: str, offset: int, limit: int) -> dict[str
     return {"ok": True, "kind": kind, "total": len(items), "offset": offset, "items": items[offset : offset + limit]}
 
 
+def spare_last_copies(root: Path, state_dir: Path, paths: list[str]) -> list[str]:
+    """`paths` without the copy of each duplicate set that has to stay.
+
+    The report can be older than the disk: a copy it lists may be gone since
+    (removed from the dashboard while a scan held the lock, or outside the
+    downloader). So removing duplicates never takes every copy that is still
+    there: when it would, the first of them in the report's order is left. The
+    copies found gone are taken off the report.
+    """
+    wanted = set(paths)
+    spared: set[str] = set()
+    gone: set[str] = set()
+    for group in load_index(state_dir)["report"]["groups"]:
+        members = [file["path"] for file in group["files"]]
+        if not wanted.intersection(members):
+            continue
+        present = [path for path in members if (root / path).is_file()]
+        gone.update(set(members) - set(present))
+        if present and wanted.issuperset(present):
+            spared.add(present[0])
+    if gone:
+        forget_files(state_dir, gone)
+    return [path for path in paths if path not in spared]
+
+
 def extra_identical_files(state_dir: Path) -> list[str]:
     """Every copy but the best of each group of identical files."""
     report = load_index(state_dir)["report"]

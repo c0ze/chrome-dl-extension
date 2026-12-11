@@ -670,11 +670,18 @@ async function retryFailedDashboardJobs() {
     const retried = response.retried || 0;
     const remaining = response.remaining_failed || 0;
     const extra = remaining ? ` (${remaining} left because the queue limit was reached)` : "";
+    // A video the user removed is not downloaded again by a retry either.
+    const removed = response.removed_count || 0;
+    const removedNote = removed
+      ? ` ${removed} left as failed: you removed ${removed === 1 ? "that video" : "those videos"}.`
+      : "";
     showMessage(
       retried ? "success" : "info",
-      retried
+      (retried
         ? `Retried ${retried} failed ${retried === 1 ? "download" : "downloads"}${extra}.`
-        : "There are no failed downloads to retry."
+        : removed
+          ? "Nothing to retry."
+          : "There are no failed downloads to retry.") + removedNote
     );
     void pollDownloads();
   } catch (error) {

@@ -129,7 +129,7 @@ async function boot(world, search = "") {
       case "download":
         return { ok: true, download_dir: payload.download_dir };
       default:
-        return { ok: true, thumbs: {} };
+        return world.replies?.[payload.type] ?? { ok: true, thumbs: {} };
     }
   };
 
@@ -618,6 +618,18 @@ test("Retry Failed button appears when jobs failed and triggers retry_failed_job
   retryButton.click();
   await settle();
   assert.equal(page.sent("retry_failed_jobs").length, 1);
+});
+
+test("Retry Failed says when a failed download is left alone because its video was removed", async () => {
+  const world = makeWorld();
+  world.jobs = [job("1", "alice", { status: "failed" }), job("2", "bob", { status: "failed" })];
+  world.replies = { retry_failed_jobs: { ok: true, retried: 1, remaining_failed: 0, removed_count: 1 } };
+  const page = await boot(world);
+
+  page.$("#retry-failed-button").click();
+  await settle();
+
+  assert.match(page.$("#message").textContent, /Retried 1 failed download\. 1 left as failed: you removed that video\./);
 });
 
 test("dashboard search and status filter narrow the displayed download groups", async () => {
