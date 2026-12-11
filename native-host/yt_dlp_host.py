@@ -2110,15 +2110,16 @@ def remove_library_files(paths: list[Any], reason: str) -> dict[str, Any]:
     if library_check.scan_is_running(STATE_DIR):
         return {"ok": False, "error": "A library scan is running. Remove files when it has finished."}
     root = library_root()
-    relatives = [str(path) for path in paths]
-    if reason == "duplicate":
-        relatives = library_check.spare_last_copies(root, STATE_DIR, relatives)
+    asked = [str(path) for path in paths]
+    # `kept` counts the files left because no other copy of them would remain.
+    relatives = library_check.removable_duplicates(root, STATE_DIR, asked) if reason == "duplicate" else asked
     targets = []
     for relative in relatives:
         thumb = library_check.thumbs_dir(STATE_DIR) / f"{library_check.thumbnail_key(relative)}.jpg"
         targets.append({"relative": relative, "thumb": str(thumb), "reason": reason})
     with curation.open_favorites(library_root()) as db:
-        return curation.remove_videos(root, STATE_DIR, ARCHIVE_PATH, targets, db)
+        response = curation.remove_videos(root, STATE_DIR, ARCHIVE_PATH, targets, db)
+    return {**response, "kept": len(asked) - len(relatives)}
 
 
 def favorite_target(message: dict[str, Any]) -> Path:
@@ -2205,7 +2206,9 @@ def x_handle_folders(handles_state: dict[str, Any]) -> list[tuple[str, Path | No
             folder_dir = Path(folder["base_dir"]) / folder["name"]
             try:
                 resolved: Path | None = folder_dir.resolve()
-            except OSError:
+            except (OSError, RuntimeError):
+                # Unreadable, or a folder that links to itself (an error before
+                # Python 3.13): matched by its written path only.
                 resolved = None
             folders.append((os.path.normpath(str(folder_dir)), resolved, username))
     return folders

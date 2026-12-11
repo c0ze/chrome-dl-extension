@@ -168,7 +168,12 @@ is loaded.
   download folder for broken videos (empty, unreadable, or cut short) and for
   duplicates: identical copies, and the same video at another quality. The
   scan runs in the background, needs `ffmpeg` and `ffprobe`, and only reads
-  new or changed files the next time.
+  new or changed files the next time. A file is deleted as a duplicate only
+  while the report lists it in a set that keeps another copy on disk: when the
+  other copies are gone since the scan (removed from the dashboard, or by
+  hand), it is kept and the page says so. `Retry Failed` does not retry a
+  download whose video you removed, and a new video that did not fit in a
+  full queue stays new for its handle.
 - `Remove` on a finished download, a favorite or in Library Check deletes the
   video from disk. It is listed under `Removed` on the downloads screen with
   its thumbnail, post link, size and length, and its id stays in the download

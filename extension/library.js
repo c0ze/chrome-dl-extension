@@ -5,6 +5,9 @@ import { findHandleEntry, formatBytes, formatDuration, scanSummary, twitterProfi
 import { createPlayer, playerLabel } from "./player.js";
 
 const HOST_NAME = "dev.arda.ytdlp_host";
+// A duplicate is only deleted while another copy of it stays: this page may
+// show a set whose other copies were removed since the scan.
+const KEPT_LAST_COPY = "No other copy is left, so this is not a duplicate any more. Scan the library again.";
 const PAGE_SIZE = 40;
 const POLL_MS = 2000;
 const THUMBNAIL_BATCH = 24;
@@ -126,10 +129,13 @@ function playFiles(paths, index) {
       if (!window.confirm("Delete this video from disk? Removed videos are listed on the downloads screen.")) {
         return false;
       }
-      await hostAction(
+      const response = await hostAction(
         { type: "remove_library_files", reason: openedTab === "broken" ? "broken" : "duplicate", paths: [entry.relative] },
         "The file could not be removed."
       );
+      if (response.kept) {
+        throw new Error(KEPT_LAST_COPY);
+      }
       removedAny = true;
       showMessage("success", "Deleted 1 file. It is listed under Removed on the downloads screen.");
       return true;
@@ -426,7 +432,12 @@ async function remove(paths, payload = { paths }) {
       { type: "remove_library_files", reason: tab === "broken" ? "broken" : "duplicate", ...payload },
       "The files could not be removed."
     );
-    showMessage("success", `Deleted ${response.removed} ${response.removed === 1 ? "file" : "files"}. They are listed under Removed on the downloads screen.`);
+    const deleted = `Deleted ${response.removed} ${response.removed === 1 ? "file" : "files"}. They are listed under Removed on the downloads screen.`;
+    // The host leaves a duplicate that has no other copy left (see KEPT_LAST_COPY).
+    const kept = response.kept
+      ? `Kept ${response.kept} ${response.kept === 1 ? "file" : "files"}. ${KEPT_LAST_COPY}`
+      : "";
+    showMessage(response.removed ? "success" : "info", [response.removed || !kept ? deleted : "", kept].filter(Boolean).join(" "));
   } catch (error) {
     showMessage("error", error.message);
   }

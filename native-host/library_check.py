@@ -713,29 +713,32 @@ def report_page(state_dir: Path, kind: str, offset: int, limit: int) -> dict[str
     return {"ok": True, "kind": kind, "total": len(items), "offset": offset, "items": items[offset : offset + limit]}
 
 
-def spare_last_copies(root: Path, state_dir: Path, paths: list[str]) -> list[str]:
-    """`paths` without the copy of each duplicate set that has to stay.
+def removable_duplicates(root: Path, state_dir: Path, paths: list[str]) -> list[str]:
+    """The `paths` that may be deleted as duplicates, in their order.
 
-    The report can be older than the disk: a copy it lists may be gone since
-    (removed from the dashboard while a scan held the lock, or outside the
-    downloader). So removing duplicates never takes every copy that is still
-    there: when it would, the first of them in the report's order is left. The
-    copies found gone are taken off the report.
+    A file goes as a duplicate only while the report lists it in a set that
+    keeps another copy on disk. The page that asks may be older than the
+    report, and the report older than the disk: a copy it lists may be gone
+    since (removed from the dashboard while a scan held the lock, or outside
+    the downloader). So a file in no set is left, and when a request names
+    every copy that is still there, the first in the report's order is left.
+    A link is no copy, as in library_file. The copies found gone are taken off
+    the report.
     """
     wanted = set(paths)
-    spared: set[str] = set()
+    removable: set[str] = set()
     gone: set[str] = set()
     for group in load_index(state_dir)["report"]["groups"]:
         members = [file["path"] for file in group["files"]]
         if not wanted.intersection(members):
             continue
-        present = [path for path in members if (root / path).is_file()]
+        present = [path for path in members if (root / path).is_file() and not (root / path).is_symlink()]
         gone.update(set(members) - set(present))
-        if present and wanted.issuperset(present):
-            spared.add(present[0])
+        staying = [path for path in present if path not in wanted]
+        removable.update(wanted.intersection(present if staying else present[1:]))
     if gone:
         forget_files(state_dir, gone)
-    return [path for path in paths if path not in spared]
+    return [path for path in paths if path in removable]
 
 
 def extra_identical_files(state_dir: Path) -> list[str]:

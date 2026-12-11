@@ -15,7 +15,7 @@ const settle = async () => {
   for (let i = 0; i < 15; i += 1) await tick();
 };
 
-async function bootLibrary({ broken = [], identical = [], similar = [], holdBroken = null } = {}) {
+async function bootLibrary({ broken = [], identical = [], similar = [], holdBroken = null, removeReply = null } = {}) {
   const dom = new JSDOM(HTML, { url: "http://localhost/library.html", pretendToBeVisual: true });
   const { window } = dom;
   openWindows.push(window);
@@ -66,6 +66,8 @@ async function bootLibrary({ broken = [], identical = [], similar = [], holdBrok
         return { ok: true, tags: payload.tags, known: payload.tags, favorite: true };
       case "get_library_thumbnails":
         return { ok: true, thumbs: {} };
+      case "remove_library_files":
+        return removeReply ?? { ok: true, removed: 1, kept: 0 };
       default:
         return { ok: true, removed: 1 };
     }
@@ -144,4 +146,35 @@ test("switching Library Check tabs drops a stale Broken response without crashin
   await settle();
 
   assert.equal(page.$$("#report-list .download-tile").length, 2, "identical tiles stayed intact");
+});
+
+const PAIR = {
+  kind: "identical",
+  files: [
+    { path: "group a/alice/a.mp4", size: 2048, width: 640, height: 360, duration: 5, thumb: "t1" },
+    { path: "group a/alice/a copy.mp4", size: 2048, width: 640, height: 360, duration: 5, thumb: "t1" },
+  ],
+};
+
+test("a copy the host kept because no other is left is not reported as deleted", async () => {
+  const page = await bootLibrary({ identical: [PAIR], removeReply: { ok: true, removed: 0, kept: 1 } });
+
+  page.$$("#report-list button").find((button) => button.textContent === "Remove the Other").click();
+  await settle();
+
+  assert.match(page.$("#message").textContent, /Kept 1 file\. No other copy is left/);
+  assert.doesNotMatch(page.$("#message").textContent, /Deleted/);
+});
+
+test("the player says so when Remove kept the only copy left, and stays on the video", async () => {
+  const page = await bootLibrary({ identical: [PAIR], removeReply: { ok: true, removed: 0, kept: 1 } });
+  page.$$("#report-list button").find((button) => button.textContent === "Play").click();
+  await settle();
+
+  page.$(".player [data-action='remove']").click();
+  await settle();
+
+  assert.match(page.$(".player-title").textContent, /1 of 2/, "nothing left the player's list");
+  assert.match(page.$(".player-failure").textContent, /No other copy is left/);
+  assert.doesNotMatch(page.$("#message").textContent, /Deleted/);
 });

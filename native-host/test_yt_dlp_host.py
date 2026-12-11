@@ -2399,7 +2399,7 @@ class RemoveLibraryFilesTests(LibraryCase):
         self.addCleanup(patcher.stop)
 
     def test_library_check_removals_are_recorded_with_their_reason(self) -> None:
-        self.video("group d/alice/copy.mp4")
+        self.duplicates(["group d/alice/original.mp4", "group d/alice/copy.mp4"])
         with unittest.mock.patch.object(host.curation, "video_length", return_value=None):
             response = host.handle_message(
                 {"type": "remove_library_files", "paths": ["group d/alice/copy.mp4"], "reason": "duplicate"}
@@ -2409,23 +2409,58 @@ class RemoveLibraryFilesTests(LibraryCase):
         self.assertFalse((self.library / "group d/alice/copy.mp4").exists())
         self.assertEqual(host.curation.read_removed(self.root)[0]["reason"], "duplicate")
 
-    def stale_duplicates(self, kind: str = "identical") -> tuple[Path, Path]:
-        """A report listing two copies, of which the kept one is gone from disk since."""
-        kept = self.video("group d/alice/clip.mp4")
-        extra = self.video("group d/alice/clip copy.mp4")
+    def duplicates(self, relatives: list[str], kind: str = "identical") -> list[Path]:
+        """Videos on disk that the library report lists as one set of duplicates."""
         check = host.library_check
-        files = [{"path": f"group d/alice/{path.name}", "size": 1, "thumb": "0" * 16} for path in (kept, extra)]
+        files = [{"path": relative, "size": 1, "thumb": "0" * 16} for relative in relatives]
         check.write_json(
             check.index_path(host.STATE_DIR),
             {
                 "version": check.INDEX_VERSION,
-                "files": {file["path"]: {} for file in files},
-                "report": {**check.empty_report(), "groups": [{"kind": kind, "files": files}], "scanned": 2},
+                "files": {relative: {} for relative in relatives},
+                "report": {**check.empty_report(), "groups": [{"kind": kind, "files": files}], "scanned": len(files)},
             },
         )
+        return [self.video(relative) for relative in relatives]
+
+    def stale_duplicates(self, kind: str = "identical") -> tuple[Path, Path]:
+        """A report listing two copies, of which the kept one is gone from disk since."""
+        kept, extra = self.duplicates(["group d/alice/clip.mp4", "group d/alice/clip copy.mp4"], kind)
         # Removed while a scan held the lock, so the report never heard of it.
         kept.unlink()
         return kept, extra
+
+    def remove_as_duplicate(self, relative: str) -> dict[str, Any]:
+        with unittest.mock.patch.object(host.curation, "video_length", return_value=None):
+            return host.handle_message({"type": "remove_library_files", "paths": [relative], "reason": "duplicate"})
+
+    def test_asking_again_from_a_stale_page_still_keeps_the_last_copy(self) -> None:
+        # The first refusal takes the set off the report; a page that still
+        # shows it can send the same request again.
+        _kept, extra = self.stale_duplicates()
+        first = self.remove_as_duplicate("group d/alice/clip copy.mp4")
+        again = self.remove_as_duplicate("group d/alice/clip copy.mp4")
+
+        self.assertTrue(extra.is_file())
+        self.assertEqual((first["removed"], first["kept"]), (0, 1))
+        self.assertEqual((again["removed"], again["kept"]), (0, 1))
+
+    def test_a_file_the_report_lists_in_no_set_is_not_removed_as_a_duplicate(self) -> None:
+        lone = self.video("group d/alice/lone.mp4")
+        response = self.remove_as_duplicate("group d/alice/lone.mp4")
+
+        self.assertTrue(lone.is_file())
+        self.assertEqual(response["kept"], 1)
+
+    def test_a_link_in_the_kept_copy_s_place_is_no_copy(self) -> None:
+        kept, extra = self.stale_duplicates()
+        elsewhere = self.root / "another video.mp4"
+        elsewhere.write_bytes(b"y")
+        kept.symlink_to(elsewhere)
+
+        self.remove_as_duplicate("group d/alice/clip copy.mp4")
+
+        self.assertTrue(extra.is_file(), "the library never takes a link for a video")
 
     def test_remove_all_extra_copies_never_takes_the_last_copy_left(self) -> None:
         _kept, extra = self.stale_duplicates()
@@ -3049,6 +3084,25 @@ class ReviewRegressionTests(LibraryCase):
         self.assertEqual(len(favs["items"]), 4)
         self.assertTrue(all(item["profile_url"] == "https://x.com/carol" for item in favs["items"]))
         self.assertEqual(sorted(resolved), sorted(handle_folders), "once each, not once per favorite")
+
+    def test_get_favorites_survives_a_handle_folder_that_cannot_be_resolved(self) -> None:
+        clip = self.video("group a/alice/alice-1234567890001.mp4")
+        for name in ("alice", "bob"):
+            host.handle_message({"type": "add_handle", "handle": name, "group": "group a"})
+        with host.curation.open_favorites(self.library) as db:
+            host.curation.set_favorite(db, clip, True)
+        real_resolve = Path.resolve
+
+        def looping(path: Path, *args: object, **kwargs: object) -> Path:
+            # What a folder that links to itself raises before Python 3.13.
+            if path.name == "bob":
+                raise RuntimeError(f"Symlink loop from {path}")
+            return real_resolve(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "resolve", looping):
+            favs = host.handle_message({"type": "get_favorites", "group": "group a"})
+
+        self.assertEqual(favs["items"][0]["profile_url"], "https://x.com/alice")
 
     def test_multi_video_post_splits_into_one_completed_job_per_file(self) -> None:
         clip1 = self.video("group a/alice/alice-1234567890001.mp4")
